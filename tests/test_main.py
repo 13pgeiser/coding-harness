@@ -1634,9 +1634,15 @@ def test_run_agent_detects_repeated_error_signature(
 def test_run_agent_detects_state_oscillation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """write_file A -> B -> A is flagged as a state oscillation."""
+
+    # An explicit wide console: the panel names the file, whose
+    # ``tmp_path`` is longer under xdist (``popen-gwN/`` suffix), and
+    # at a narrow ambient width Rich would wrap the message so the
+    # asserted phrase is split across lines.
+    stream = StringIO()
+    console = main_module.make_console(file=stream, width=200)
 
     def fake_execute_tool(name: str, args: dict[str, Any]) -> str:
         if name == "write_file":
@@ -1669,14 +1675,14 @@ def test_run_agent_detects_state_oscillation(
             [_chunk(content="Stopped toggling.")],
         ],
     )
-    run_agent(client, "test-model", "task")
+    run_agent(client, "test-model", "task", console=console)
     last_messages = client.completions.calls[-1]["messages"]
     assert any(
         m["role"] == "system"
         and "returned to a previous state" in str(m.get("content"))
         for m in last_messages
     )
-    assert "returned to a previous state" in capsys.readouterr().out
+    assert "returned to a previous state" in stream.getvalue()
 
 
 def test_run_agent_guard_passes_through_single_calls(

@@ -7,3 +7,4 @@ ruff
 ty
 pytest
 pytest-cov
+pytest-xdist

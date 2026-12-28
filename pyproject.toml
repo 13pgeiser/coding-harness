@@ -58,6 +58,13 @@ testpaths = ["tests"]
 addopts = [
     "--strict-config",
     "--strict-markers",
+    # Run the suite in parallel (pytest-xdist): one worker per CPU by
+    # default, tests distributed dynamically (`load`) so slow tests
+    # spread across workers instead of one file dominating the run.
+    # pytest-cov combines per-worker coverage data and still enforces
+    # the 100% gate. Override with e.g. `pytest -n 0` for a serial run.
+    "-n",
+    "auto",
     "--cov=coding_harness",
     "--cov-report=term-missing",
     "--cov-fail-under=100",

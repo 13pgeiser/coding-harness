@@ -105,7 +105,13 @@ Minimal coding harness.
 - `tests/` contains the pytest suite for the package (fakes, no network):
   `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
   `main.py`, `tests/test_ui.py` covers `ui.py`, and
-  `tests/test_guard.py` covers `guard.py`.
+  `tests/test_guard.py` covers `guard.py`. The suite runs in parallel
+  under pytest-xdist (`-n auto` in `pyproject.toml` `addopts`, with
+  pytest-cov still combining per-worker coverage to the 100% gate);
+  `pytest -n 0` runs it serially. `tests/conftest.py` chdirs every
+  test into its own `tmp_path` (autouse), so no test can read or
+  write the repository root (e.g. a leftover `session.jsonl`) and
+  the suite is safe to run in parallel.
 - `coding_harness.spec` is the PyInstaller spec for the single-file
   executable: it freezes the root-level `__main__.py` with
   `tiktoken_ext.openai_public` as a hidden import (tiktoken discovers
@@ -121,9 +127,10 @@ Minimal coding harness.
     application. Pass arguments via `ARGS`, e.g.
     `make run ARGS="--base-url http://localhost:9931/v1 --model MODEL"`.
   - `make check` installs `requirements-dev.txt` (ruff, ty, pytest,
-    pytest-cov) into `venv/` if needed, then runs `ruff check`,
-    `ruff format --check`, `ty check`, and `pytest` with branch
-    coverage. It must pass with 100% coverage.
+    pytest-cov, pytest-xdist) into `venv/` if needed, then runs
+    `ruff check`, `ruff format --check`, `ty check`, and `pytest`
+    with branch coverage (in parallel via pytest-xdist, see
+    `tests/` above). It must pass with 100% coverage.
   - `make release` installs `requirements-release.txt` (PyInstaller)
     into `venv/` if needed, then builds the single-file executable
     `dist/coding-harness` (`--onefile`, host platform/Python only).
