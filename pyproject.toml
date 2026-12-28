@@ -14,3 +14,60 @@ coding-harness = "coding_harness.main:main"
 
 [tool.setuptools.packages.find]
 include = ["coding_harness*"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 88
+src = ["."]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    # No copyright header policy for this project.
+    "CPY001",
+    # Exception messages are built once at the raise site; the f-string
+    # form is intentional and keeps the underlying error in the message.
+    # (TRY003 likewise: messages are user-facing, not class-defined.)
+    "EM101",
+    "EM102",
+    "TRY003",
+    # Pairs of mutually incompatible docstring rules (only one of each
+    # can be active); and COM812, which conflicts with `ruff format`.
+    "COM812",
+    "D203",
+    "D211",
+    "D212",
+    "D213",
+    # Tests use plain asserts and fixtures by design; D and S101
+    # (assert) are disabled per-file for tests/ instead.
+    "S101",
+]
+# The harness is a CLI: print() is its user interface.
+[tool.ruff.lint.per-file-ignores]
+"coding_harness/**" = ["T201"]
+"tests/**" = ["D", "PLR2004", "S101"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ty.environment]
+python-version = "3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+    "--strict-config",
+    "--strict-markers",
+    "--cov=coding_harness",
+    "--cov-report=term-missing",
+    "--cov-fail-under=100",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["coding_harness"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+skip_covered = false

@@ -1,0 +1,9 @@
+# Development-only dependencies: linting, type checking, and tests.
+#
+# Runtime code depends only on requirements.txt. Install both with:
+#   pip install -r requirements.txt -r requirements-dev.txt
+# (`make check` does this automatically.)
+ruff
+ty
+pytest
+pytest-cov
