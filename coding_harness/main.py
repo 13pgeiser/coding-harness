@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 DEFAULT_BASE_URL = "http://localhost:9931/v1"
-MAX_STEPS = 100
+MAX_STEPS = 1000
 
 
 class _Completions(Protocol):
