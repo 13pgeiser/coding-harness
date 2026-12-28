@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from openai import OpenAI
+
+from .tool import execute_tool, tool_names, tools
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -29,12 +30,12 @@ __all__ = [
     "parse_args",
     "resolve_model",
     "run_agent",
+    "tool_names",
     "tools",
 ]
 
 DEFAULT_BASE_URL = "http://localhost:9931/v1"
 MAX_STEPS = 100
-_SHELL_TIMEOUT_SECONDS = 240
 
 
 class _Completions(Protocol):
@@ -91,55 +92,7 @@ class _ModelsClient(Protocol):
         ...
 
 
-# 1. Define the tools the agent can use
-tools: list[ChatCompletionToolUnionParam] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "run_shell",
-            "description": (
-                "Execute a shell command (e.g., run python scripts, pytest, ls, git)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "The bash command to run",
-                    },
-                },
-                "required": ["command"],
-            },
-        },
-    },
-]
-
-
-# 2. Implement the tool functions locally
-def execute_tool(name: str, args: dict[str, Any]) -> str:
-    """Execute a tool by name and return its output as a string.
-
-    Unknown tools and execution failures (missing/invalid arguments,
-    timeouts, OS errors) are reported as strings instead of raising,
-    so the agent loop can feed them back to the model.
-    """
-    if name != "run_shell":
-        return f"Unknown tool: {name}"
-    try:
-        result = subprocess.run(  # noqa: S602 -- run_shell is intentionally a shell
-            args["command"],
-            check=False,
-            capture_output=True,
-            shell=True,
-            text=True,
-            timeout=_SHELL_TIMEOUT_SECONDS,
-        )
-    except (KeyError, OSError, TypeError, subprocess.SubprocessError) as exc:
-        return f"Error executing {name}: {exc!s}"
-    return f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-
-
-# 3. The agent loop
+# The agent loop
 def run_agent(
     client: _ChatClient,
     model: str,
@@ -269,9 +222,10 @@ def main(argv: list[str] | None = None) -> int:
         "Your goal is to provide accurate, production-ready code and "
         "concise technical guidance.\n"
         f"Current directory: {Path.cwd()}\n"
-        "Read AGENTS.md if it exists.\n"
-        "Implement TASK.md if it exists.\n"
     )
+    prompt += f"You can use the following tools: {', '.join(tool_names())}\n"
+    prompt += "Read AGENTS.md if it exists.\n"
+    prompt += "Implement TASK.md if it exists.\n"
     print(prompt)
     run_agent(client, model, prompt)
     return 0

@@ -2,11 +2,19 @@
 
 Minimal coding harness.
 
-- `coding_harness/` is the Python package. `coding_harness/main.py`
-  contains the tools (`run_shell`) and the agent loop, and
-  `python -m coding_harness` (via `coding_harness/__main__.py`) is the
-  entry point.
-- `tests/` contains the pytest suite for the package (fakes, no network).
+- `coding_harness/` is the Python package. `coding_harness/tool.py`
+  contains all the tools (`run_shell`, `read_file`, `write_file`,
+  `edit_file`), the advertised `tools` list, and `execute_tool`
+  (which reports failures as strings for the model). `read_file`
+  returns 1-based, line-numbered ranges (`start_line`/`end_line`,
+  inclusive, `end_line` clamped to EOF, max 2000 lines); file writes
+  are atomic. `coding_harness/main.py` contains the agent loop, CLI
+  parsing, and model resolution, and `python -m coding_harness` (via
+  `coding_harness/__main__.py`) is the entry point. `main()` lists the
+  tools in its prompt right after the current-directory line.
+- `tests/` contains the pytest suite for the package (fakes, no network):
+  `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
+  `main.py`.
 - `Makefile` manages the venv and launching the application:
   - `make setup` creates `venv/` (and installs `requirements.txt`) if it
     does not already exist.

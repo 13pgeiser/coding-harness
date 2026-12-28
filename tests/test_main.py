@@ -18,6 +18,7 @@ from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
 from coding_harness import main as main_module
+from coding_harness import tool as tool_module
 from coding_harness.main import (
     DEFAULT_BASE_URL,
     _model_id,
@@ -202,12 +203,28 @@ def _patch_run_agent(
 # --- tools / execute_tool --------------------------------------------------
 
 
-def test_tools_advertises_run_shell() -> None:
-    assert len(tools) == 1
-    assert tools[0]["type"] == "function"
-    tool = cast("dict[str, Any]", tools[0])
-    assert tool["function"]["name"] == "run_shell"
-    assert tool["function"]["parameters"]["required"] == ["command"]
+def test_tools_advertises_all_tools() -> None:
+    assert [cast("dict[str, Any]", t)["function"]["name"] for t in tools] == [
+        "run_shell",
+        "read_file",
+        "write_file",
+        "edit_file",
+    ]
+    assert all(t["type"] == "function" for t in tools)
+    by_name = {
+        cast("dict[str, Any]", t)["function"]["name"]: cast("dict[str, Any]", t)[
+            "function"
+        ]["parameters"]["required"]
+        for t in tools
+    }
+    assert by_name == {
+        "run_shell": ["command"],
+        "read_file": ["path"],
+        "write_file": ["path", "content"],
+        "edit_file": ["path", "old_text", "new_text"],
+    }
+    assert main_module.tools is tool_module.tools
+    assert main_module.execute_tool is tool_module.execute_tool
 
 
 def test_execute_tool_run_shell_stdout_and_stderr() -> None:
@@ -257,7 +274,7 @@ def test_execute_tool_reports_subprocess_errors(
         seen.update(kwargs)
         raise exc
 
-    monkeypatch.setattr(main_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
     assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
         "Error executing run_shell: ",
     )
@@ -550,6 +567,17 @@ def test_main_uses_first_proxy_model(
     assert f"Current directory: {tmp_path}" in prompt
     assert "Read AGENTS.md if it exists." in prompt
     assert "Implement TASK.md if it exists." in prompt
+    assert (
+        "You can use the following tools: "
+        "run_shell, read_file, write_file, edit_file" in prompt
+    )
+    # The tools line comes right after the current-directory line.
+    assert prompt.index("You can use the following tools:") > prompt.index(
+        f"Current directory: {tmp_path}",
+    )
+    assert prompt.index("You can use the following tools:") < prompt.index(
+        "Read AGENTS.md if it exists.",
+    )
     out = capsys.readouterr().out
     assert f"Using model: proxy-model (base_url: {DEFAULT_BASE_URL})" in out
     assert "Implement TASK.md if it exists." in out

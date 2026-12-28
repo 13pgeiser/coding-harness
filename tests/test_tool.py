@@ -1,0 +1,630 @@
+"""Tests for coding_harness.tool (run_shell, read_file, write_file, edit_file)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+
+from coding_harness import tool as tool_module
+from coding_harness.tool import (
+    MAX_READ_LINES,
+    ToolError,
+    edit_file,
+    execute_tool,
+    read_file,
+    run_shell,
+    tool_names,
+    tools,
+    write_file,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _write(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _schema(tool_name: str) -> dict[str, Any]:
+    for entry in tools:
+        tool = cast("dict[str, Any]", entry)
+        if tool["function"]["name"] == tool_name:
+            return tool
+    pytest.fail(f"tool not advertised: {tool_name}")
+
+
+# --- advertisement ---------------------------------------------------------
+
+
+def test_tool_names_match_advertised_tools() -> None:
+    assert tool_names() == ["run_shell", "read_file", "write_file", "edit_file"]
+    assert [cast("dict[str, Any]", t)["function"]["name"] for t in tools] == (
+        tool_names()
+    )
+
+
+def test_read_file_schema() -> None:
+    tool = _schema("read_file")
+    assert tool["type"] == "function"
+    params = tool["function"]["parameters"]
+    assert params["required"] == ["path"]
+    assert set(params["properties"]) == {"path", "start_line", "end_line"}
+    assert params["properties"]["start_line"]["type"] == "integer"
+    assert params["properties"]["end_line"]["type"] == "integer"
+
+
+def test_write_file_schema() -> None:
+    assert _schema("write_file")["function"]["parameters"]["required"] == [
+        "path",
+        "content",
+    ]
+
+
+def test_edit_file_schema() -> None:
+    params = _schema("edit_file")["function"]["parameters"]
+    assert params["required"] == ["path", "old_text", "new_text"]
+    assert params["properties"]["replace_all"]["type"] == "boolean"
+    assert params["properties"]["replace_all"]["default"] is False
+
+
+# --- run_shell -------------------------------------------------------------
+
+
+def test_run_shell_stdout_and_stderr() -> None:
+    assert run_shell("printf 'out\\n'; printf 'err\\n' >&2") == (
+        "STDOUT:\nout\n\nSTDERR:\nerr\n"
+    )
+
+
+@pytest.mark.parametrize("command", ["", "   ", 42, None])
+def test_run_shell_rejects_bad_command(command: object) -> None:
+    with pytest.raises(ToolError, match="command"):
+        run_shell(cast("str", command))
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [subprocess.TimeoutExpired(cmd="sleep", timeout=240), OSError("boom")],
+)
+def test_run_shell_reports_subprocess_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        raise exc
+
+    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
+    with pytest.raises(ToolError, match="Failed to execute command"):
+        run_shell("sleep 999")
+    assert seen["shell"] is True
+    assert seen["check"] is False
+    assert seen["timeout"] == 240
+
+
+# --- read_file -------------------------------------------------------------
+
+
+def test_read_file_whole_file_with_line_numbers(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\nthree\n")
+    assert read_file(str(path)) == "1: one\n2: two\n3: three"
+
+
+def test_read_file_preserves_blank_lines(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "a\n\nb\n")
+    assert read_file(str(path)) == "1: a\n2: \n3: b"
+
+
+def test_read_file_range_is_inclusive(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\nthree\nfour\n")
+    assert read_file(str(path), 2, 3) == "2: two\n3: three"
+
+
+def test_read_file_start_only_and_end_only(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\nthree\n")
+    assert read_file(str(path), start_line=2) == "2: two\n3: three"
+    assert read_file(str(path), end_line=2) == "1: one\n2: two"
+
+
+def test_read_file_accepts_integer_strings(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\nthree\n")
+    assert read_file(str(path), " 2 ", "3") == "2: two\n3: three"
+
+
+def test_read_file_end_beyond_eof_is_clamped(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\n")
+    assert read_file(str(path), 1, 99) == "1: one\n2: two"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"start_line": 3, "end_line": 2}, "must not be before"),
+        ({"start_line": 0}, "at least 1"),
+        ({"start_line": -1}, "at least 1"),
+        ({"end_line": 0}, "at least 1"),
+        ({"start_line": True}, "must be an integer"),
+        ({"start_line": 1.5}, "must be an integer"),
+        ({"start_line": "two"}, "must be an integer"),
+        ({"start_line": ""}, "must be an integer"),
+        ({"start_line": None, "end_line": "1.5"}, "must be an integer"),
+    ],
+)
+def test_read_file_rejects_bad_ranges(
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\n")
+    with pytest.raises(ToolError, match=match):
+        read_file(str(path), **kwargs)
+
+
+def test_read_file_start_beyond_eof(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\n")
+    with pytest.raises(ToolError, match=r"beyond end of file.*has 2 line"):
+        read_file(str(path), start_line=3)
+
+
+def test_read_file_empty_file(tmp_path: Path) -> None:
+    path = _write(tmp_path, "empty.txt", "")
+    assert read_file(str(path)) == "File is empty (0 lines)."
+    with pytest.raises(ToolError, match=r"beyond end of file.*empty"):
+        read_file(str(path), start_line=2)
+
+
+def test_read_file_max_lines(tmp_path: Path) -> None:
+    path = tmp_path / "big.txt"
+    path.write_text(
+        "".join(f"line {i}\n" for i in range(1, MAX_READ_LINES + 2)),
+        encoding="utf-8",
+    )
+    assert len(read_file(str(path), 1, MAX_READ_LINES).splitlines()) == MAX_READ_LINES
+    with pytest.raises(ToolError, match="exceeds the maximum"):
+        read_file(str(path))
+    assert read_file(str(path), 2, MAX_READ_LINES + 1) == "\n".join(
+        f"{n}: line {n}" for n in range(2, MAX_READ_LINES + 2)
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [42, None, "", "   ", "a\x00b"],
+)
+def test_read_file_rejects_bad_path(bad_path: object) -> None:
+    with pytest.raises(ToolError, match="path"):
+        read_file(cast("str", bad_path))
+
+
+def test_read_file_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="File not found"):
+        read_file(str(tmp_path / "nope.txt"))
+
+
+def test_read_file_directory(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="directory"):
+        read_file(str(tmp_path))
+
+
+def test_read_file_not_regular_file(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(ToolError, match="not a regular file"):
+        read_file(str(fifo))
+
+
+def test_read_file_invalid_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "bin.dat"
+    path.write_bytes(b"\xff\xfe not text")
+    with pytest.raises(ToolError, match="not valid UTF-8"):
+        read_file(str(path))
+
+
+def test_read_file_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(tmp_path, "a.txt", "secret\n")
+
+    def fake_open(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(tool_module.Path, "open", fake_open)
+    with pytest.raises(ToolError, match="Cannot read file"):
+        read_file(str(path))
+
+
+# --- write_file ------------------------------------------------------------
+
+
+def test_write_file_creates_new_file(tmp_path: Path) -> None:
+    path = tmp_path / "new.txt"
+    assert write_file(str(path), "hello\n") == f"Created {path} (6 characters)."
+    assert path.read_text(encoding="utf-8") == "hello\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_write_file_overwrites_and_preserves_mode(tmp_path: Path) -> None:
+    path = _write(tmp_path, "script.sh", "old\n")
+    path.chmod(0o755)
+    assert write_file(str(path), "new\n") == f"Overwrote {path} (4 characters)."
+    assert path.read_text(encoding="utf-8") == "new\n"
+    assert path.stat().st_mode & 0o777 == 0o755
+
+
+def test_write_file_creates_parent_directories(tmp_path: Path) -> None:
+    path = tmp_path / "a" / "b" / "deep.txt"
+    write_file(str(path), "deep")
+    assert path.read_text(encoding="utf-8") == "deep"
+
+
+def test_write_file_empty_and_whitespace_content(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.txt"
+    assert write_file(str(empty), "") == f"Created {empty} (0 characters)."
+    assert empty.read_text(encoding="utf-8") == ""
+    ws = tmp_path / "ws.txt"
+    write_file(str(ws), "   \n")
+    assert ws.read_text(encoding="utf-8") == "   \n"
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("", "x"),
+        ("   ", "x"),
+        ("a\x00b", "x"),
+        (42, "x"),
+        ("ok.txt", 42),
+        ("ok.txt", None),
+    ],
+)
+def test_write_file_rejects_bad_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: object,
+    content: object,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ToolError):
+        write_file(cast("str", path), cast("str", content))
+
+
+def test_write_file_directory(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="directory"):
+        write_file(str(tmp_path), "x")
+
+
+def test_write_file_parent_is_a_file(tmp_path: Path) -> None:
+    blocker = _write(tmp_path, "blocker", "not a directory")
+    with pytest.raises(ToolError, match="Cannot create parent directory"):
+        write_file(str(blocker / "child.txt"), "x")
+
+
+def test_write_file_replace_failure_keeps_original(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write(tmp_path, "a.txt", "original\n")
+
+    def failing_replace(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(tool_module.Path, "replace", failing_replace)
+    with pytest.raises(ToolError, match="Cannot write file"):
+        write_file(str(path), "replacement\n")
+    assert path.read_text(encoding="utf-8") == "original\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_write_file_temp_creation_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_temp(*_args: object, **_kwargs: object) -> object:
+        raise OSError("no temp")
+
+    monkeypatch.setattr(tool_module.tempfile, "NamedTemporaryFile", failing_temp)
+    with pytest.raises(ToolError, match="Cannot write file"):
+        write_file(str(tmp_path / "a.txt"), "x")
+
+
+def test_write_file_chmod_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write(tmp_path, "a.txt", "old\n")
+
+    def failing_chmod(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
+        raise OSError("chmod failed")
+
+    monkeypatch.setattr(tool_module.Path, "chmod", failing_chmod)
+    with pytest.raises(ToolError, match="Cannot write file"):
+        write_file(str(path), "new\n")
+    assert path.read_text(encoding="utf-8") == "old\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_write_file_unencodable_content(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="Cannot write file"):
+        write_file(str(tmp_path / "a.txt"), "\ud800")
+    assert not (tmp_path / "a.txt").exists()
+
+
+# --- edit_file -------------------------------------------------------------
+
+
+def test_edit_file_replaces_unique_occurrence(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "hello world\nsecond line\n")
+    assert edit_file(str(path), "world", "there") == (
+        f"Edited {path}: replaced 1 occurrence."
+    )
+    assert path.read_text(encoding="utf-8") == "hello there\nsecond line\n"
+
+
+def test_edit_file_replace_all(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "foo foo foo\n")
+    assert edit_file(str(path), "foo", "bar", replace_all=True) == (
+        f"Edited {path}: replaced 3 occurrences."
+    )
+    assert path.read_text(encoding="utf-8") == "bar bar bar\n"
+
+
+def test_edit_file_replace_all_with_single_occurrence(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "only once\n")
+    edit_file(str(path), "once", "twice", replace_all=True)
+    assert path.read_text(encoding="utf-8") == "only twice\n"
+
+
+def test_edit_file_can_delete_with_empty_new_text(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "keep\nremove\nkeep\n")
+    edit_file(str(path), "remove\n", "")
+    assert path.read_text(encoding="utf-8") == "keep\nkeep\n"
+
+
+def test_edit_file_preserves_crlf(tmp_path: Path) -> None:
+    path = tmp_path / "crlf.txt"
+    path.write_bytes(b"first\r\nsecond\r\n")
+    edit_file(str(path), "second", "2nd")
+    assert path.read_bytes() == b"first\r\n2nd\r\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "replace_all", "match"),
+    [
+        ("", "x", False, "old_text.*must not be empty"),
+        ("x", "x", False, "identical"),
+        ("x", "y", "yes", "replace_all.*boolean"),
+        ("x", "y", 1, "replace_all.*boolean"),
+        ("x", 42, False, "new_text.*string"),
+    ],
+)
+def test_edit_file_rejects_bad_arguments(
+    tmp_path: Path,
+    old: object,
+    new: object,
+    replace_all: object,
+    match: str,
+) -> None:
+    path = _write(tmp_path, "a.txt", "x\n")
+    with pytest.raises(ToolError, match=match):
+        edit_file(
+            str(path),
+            cast("str", old),
+            cast("str", new),
+            replace_all=cast("bool", replace_all),
+        )
+
+
+def test_edit_file_not_found(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "hello\n")
+    with pytest.raises(ToolError, match="not found"):
+        edit_file(str(path), "goodbye", "hi")
+
+
+def test_edit_file_ambiguous_without_replace_all(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "same\nsame\n")
+    with pytest.raises(ToolError, match=r"occurs 2 times.*replace_all"):
+        edit_file(str(path), "same", "changed")
+
+
+def test_edit_file_missing_file_and_directory(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="File not found"):
+        edit_file(str(tmp_path / "nope.txt"), "x", "y")
+    with pytest.raises(ToolError, match="directory"):
+        edit_file(str(tmp_path), "x", "y")
+
+
+# --- execute_tool dispatch -------------------------------------------------
+
+
+def test_execute_tool_unknown_tool() -> None:
+    assert execute_tool("nope", {}) == "Unknown tool: nope"
+
+
+def test_execute_tool_non_dict_args() -> None:
+    assert execute_tool("read_file", cast("dict[str, Any]", "oops")) == (
+        "Error executing read_file: arguments must be an object (dict), got str."
+    )
+
+
+def test_execute_tool_run_shell() -> None:
+    assert execute_tool("run_shell", {"command": "echo hello"}) == (
+        "STDOUT:\nhello\n\nSTDERR:\n"
+    )
+    assert execute_tool("run_shell", {}).startswith("Error executing run_shell: ")
+    assert execute_tool("run_shell", {"command": 42}).startswith(
+        "Error executing run_shell: ",
+    )
+    assert execute_tool("run_shell", {"command": ""}).startswith(
+        "Error executing run_shell: ",
+    )
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [subprocess.TimeoutExpired(cmd="sleep", timeout=240), OSError("boom")],
+)
+def test_execute_tool_reports_subprocess_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        raise exc
+
+    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
+    assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
+        "Error executing run_shell: ",
+    )
+    assert seen["shell"] is True
+    assert seen["check"] is False
+    assert seen["timeout"] == 240
+
+
+def test_execute_tool_reports_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(_args: dict[str, Any]) -> str:
+        raise RuntimeError("surprise")
+
+    monkeypatch.setitem(tool_module._HANDLERS, "read_file", boom)  # noqa: SLF001
+    assert execute_tool("read_file", {"path": "x"}) == (
+        "Error executing read_file: surprise"
+    )
+
+
+def test_execute_tool_read_file(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "one\ntwo\nthree\n")
+    assert execute_tool("read_file", {"path": str(path)}) == (
+        "1: one\n2: two\n3: three"
+    )
+    assert (
+        execute_tool(
+            "read_file",
+            {"file_path": str(path), "start_line": 2, "end_line": 2},
+        )
+        == "2: two"
+    )
+    assert (
+        execute_tool(
+            "read_file",
+            {"filepath": str(path), "start": 2, "end": 3},
+        )
+        == "2: two\n3: three"
+    )
+    assert (
+        execute_tool(
+            "read_file",
+            {"filename": str(path), "offset": 3, "stop_line": 3},
+        )
+        == "3: three"
+    )
+    assert (
+        execute_tool(
+            "read_file",
+            {"path": str(path), "limit": 2},
+        )
+        == "1: one\n2: two"
+    )
+    assert (
+        execute_tool(
+            "read_file",
+            {"path": str(path), "start_line": 2, "limit": 2},
+        )
+        == "2: two\n3: three"
+    )
+    assert execute_tool("read_file", {"path": str(path), "limit": 0}).startswith(
+        "Error executing read_file: ",
+    )
+    assert execute_tool(
+        "read_file",
+        {"path": str(path), "end_line": 2, "limit": 1},
+    ) == (
+        "Error executing read_file: Pass either 'end_line' or 'limit' "
+        "for read_file, not both."
+    )
+    assert execute_tool("read_file", {}).startswith(
+        "Error executing read_file: Missing required argument",
+    )
+    assert execute_tool("read_file", {"path": str(tmp_path / "nope")}).startswith(
+        "Error executing read_file: File not found",
+    )
+
+
+def test_execute_tool_write_file(tmp_path: Path) -> None:
+    path = tmp_path / "out.txt"
+    assert execute_tool("write_file", {"path": str(path), "content": "hi"}) == (
+        f"Created {path} (2 characters)."
+    )
+    assert execute_tool("write_file", {"file_path": str(path), "text": "yo"}) == (
+        f"Overwrote {path} (2 characters)."
+    )
+    assert path.read_text(encoding="utf-8") == "yo"
+    other = tmp_path / "other.txt"
+    assert execute_tool("write_file", {"filepath": str(other), "data": "d"}) == (
+        f"Created {other} (1 characters)."
+    )
+    assert execute_tool("write_file", {"path": str(path)}).startswith(
+        "Error executing write_file: Missing required argument",
+    )
+    assert execute_tool("write_file", {"content": "x"}).startswith(
+        "Error executing write_file: Missing required argument",
+    )
+
+
+def test_execute_tool_edit_file(tmp_path: Path) -> None:
+    path = _write(tmp_path, "a.txt", "foo foo\n")
+    assert (
+        execute_tool(
+            "edit_file",
+            {"path": str(path), "old_str": "foo", "new_str": "bar", "all": True},
+        )
+        == f"Edited {path}: replaced 2 occurrences."
+    )
+    assert path.read_text(encoding="utf-8") == "bar bar\n"
+    assert execute_tool(
+        "edit_file",
+        {"path": str(path), "search": "bar", "replacement": "baz", "replace_all": True},
+    ).startswith("Edited")
+    assert execute_tool(
+        "edit_file",
+        {
+            "path": str(path),
+            "find": "baz",
+            "replace": "qux",
+            "replace_everywhere": True,
+        },
+    ).startswith("Edited")
+    # No replace_all given: ambiguous edits must fail.
+    _write(tmp_path, "a.txt", "same same\n")
+    assert execute_tool(
+        "edit_file",
+        {"path": str(path), "old_text": "same", "new_text": "x"},
+    ).startswith("Error executing edit_file: old_text occurs 2 times")
+    assert execute_tool(
+        "edit_file",
+        {"path": str(path), "old_text": "same"},
+    ).startswith("Error executing edit_file: Missing required argument")
+    assert execute_tool(
+        "edit_file",
+        {"old_text": "same", "new_text": "x"},
+    ).startswith("Error executing edit_file: Missing required argument")
+
+
+def test_execute_tool_write_then_read_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "round.txt"
+    execute_tool("write_file", {"path": str(path), "content": "alpha\nbeta\n"})
+    assert execute_tool("read_file", {"path": str(path), "start_line": 2}) == "2: beta"
+    execute_tool(
+        "edit_file", {"path": str(path), "old_text": "beta", "new_text": "gamma"}
+    )
+    assert read_file(str(path)) == "1: alpha\n2: gamma"
