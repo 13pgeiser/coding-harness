@@ -6,3 +6,5 @@ __pycache__/
 .coverage
 htmlcov/
 coverage.xml
+session.jsonl
+.session.jsonl.tmp

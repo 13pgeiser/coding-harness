@@ -43,7 +43,9 @@ from coding_harness.main import (
     _execute_tool_calls,
     _extract_usage,
     _is_transient_error,
+    _maybe_compact,
     _model_id,
+    _prompt_resume,
     _request_response,
     _ToolCall,
     execute_tool,
@@ -54,6 +56,7 @@ from coding_harness.main import (
     run_with_timeout,
     tools,
 )
+from coding_harness.session import SessionStore
 from coding_harness.ui import make_console
 
 if TYPE_CHECKING:
@@ -205,22 +208,24 @@ class FakeCompletions:
         self._stream_returns_completion = stream_returns_completion
         self.calls: list[dict[str, Any]] = []
 
-    def create(
+    def create(  # noqa: PLR0913
         self,
         *,
         model: str,
         messages: Iterable[ChatCompletionMessageParam],
-        tools: Iterable[ChatCompletionToolUnionParam],
+        tools: Iterable[ChatCompletionToolUnionParam] | None = None,
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:  # noqa: ANN401
         self.calls.append(
             {
                 "model": model,
                 "messages": list(messages),
-                "tools": list(tools),
+                "tools": None if tools is None else list(tools),
                 "stream": stream,
                 "stream_options": stream_options,
+                "timeout": timeout,
             },
         )
         if stream and not self._supports_streaming:
@@ -364,6 +369,9 @@ def _patch_run_agent(
         step_timeout: float | None = None,
         console: object = None,
         context_limit: int | None = None,
+        session: object = None,
+        initial_messages: object = None,
+        resume: bool = False,
     ) -> None:
         calls.append(
             {
@@ -373,6 +381,9 @@ def _patch_run_agent(
                 "step_timeout": step_timeout,
                 "console": console,
                 "context_limit": context_limit,
+                "session": session,
+                "initial_messages": initial_messages,
+                "resume": resume,
             },
         )
 
@@ -1285,14 +1296,15 @@ class _FlakyCompletions:
         self._response = response
         self.calls: list[dict[str, Any]] = []
 
-    def create(
+    def create(  # noqa: PLR0913
         self,
         *,
         model: str,  # noqa: ARG002 -- fake mirrors the SDK signature
         messages: Iterable[ChatCompletionMessageParam],  # noqa: ARG002
-        tools: Iterable[ChatCompletionToolUnionParam],  # noqa: ARG002
+        tools: Iterable[ChatCompletionToolUnionParam] | None = None,  # noqa: ARG002
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,  # noqa: ARG002
+        timeout: float | None = None,  # noqa: ARG002
     ) -> Any:  # noqa: ANN401
         self.calls.append({"stream": stream})
         if self._errors:
@@ -1891,3 +1903,477 @@ def test_main_returns_1_when_model_resolution_fails(
     captured = capsys.readouterr()
     assert "Error: Failed to list models from the proxy: boom" in captured.err
     assert "Using model" not in captured.out
+
+
+# --- compaction integration --------------------------------------------------
+
+
+def _tool_call_stream(
+    call_id: str, command: str, *, usage: int | None = None
+) -> list[Any]:
+    """A streamed response requesting one run_shell call, with usage."""
+    chunks: list[Any] = [
+        _chunk(
+            tool_calls=[
+                _delta_tool_call(
+                    0,
+                    call_id=call_id,
+                    name="run_shell",
+                    arguments=json.dumps({"command": command}),
+                ),
+            ],
+        ),
+    ]
+    if usage is not None:
+        chunks.append(_usage_chunk(usage, 0))
+    return chunks
+
+
+def _final_stream(content: str, *, usage: int | None = None) -> list[Any]:
+    chunks: list[Any] = [_chunk(content=content)]
+    if usage is not None:
+        chunks.append(_usage_chunk(usage, 0))
+    return chunks
+
+
+def _compact_stream(summary: str) -> list[Any]:
+    """A streamed summary response for the stateless compaction call."""
+    return [_chunk(content=summary)]
+
+
+def test_parse_args_session_defaults_and_explicit() -> None:
+    assert parse_args([]).session_file is None
+    assert parse_args(["--session", "custom.jsonl"]).session_file == "custom.jsonl"
+    assert parse_args(["--session-file", "other.jsonl"]).session_file == "other.jsonl"
+
+
+def test_prompt_resume_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = main_module.Path("s.jsonl")
+    assert _prompt_resume(path, input_fn=lambda _p: "y") is True
+    assert _prompt_resume(path, input_fn=lambda _p: "YES") is True
+    assert _prompt_resume(path, input_fn=lambda _p: "n") is False
+    assert _prompt_resume(path, input_fn=lambda _p: "") is False
+
+    def eof(_prompt: str) -> str:
+        raise EOFError
+
+    assert _prompt_resume(path, input_fn=eof) is False
+
+    def keyboard(_prompt: str) -> str:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _prompt_resume(path, input_fn=keyboard)
+
+    monkeypatch.setattr("builtins.input", lambda _p: "y")
+    assert _prompt_resume(path) is True
+
+
+def test_run_agent_compacts_when_usage_high(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_execute_tool(monkeypatch, result="out")
+    session = SessionStore(tmp_path / "s.jsonl")
+    client = FakeChatClient(
+        [
+            _tool_call_stream("c1", "echo 1", usage=800),
+            _tool_call_stream("c2", "echo 2", usage=800),
+            _tool_call_stream("c3", "echo 3", usage=800),
+            _compact_stream("## Primary Goal\nthe goal"),
+            _final_stream("done"),
+        ],
+    )
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=main_module.make_console(file=StringIO(), width=80),
+        context_limit=1000,
+        session=session,
+    )
+    # The compaction request was stateless: no tools.
+    compaction_call = client.completions.calls[3]
+    assert compaction_call["tools"] is None
+    assert compaction_call["timeout"] is None  # step_timeout=0 disables it
+    # The session recorded the summary and a compaction marker.
+    types = [event["type"] for event in session.events]
+    assert types.count("compaction") == 1
+    assert any(
+        event["type"] == "system"
+        and "[Context compaction summary]" in str(event["payload"].get("content"))
+        for event in session.events
+    )
+    # The final step saw the compacted history (prefix + summary kept).
+    final_messages = client.completions.calls[-1]["messages"]
+    contents = [cast("dict[str, Any]", m).get("content") for m in final_messages]
+    assert any(
+        isinstance(c, str) and "[Context compaction summary]" in c for c in contents
+    )
+    assert contents[0] == ""  # protected system prompt
+
+
+def test_run_agent_no_compaction_when_usage_low(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_execute_tool(monkeypatch, result="out")
+    session = SessionStore(tmp_path / "s.jsonl")
+    client = FakeChatClient(
+        [
+            _tool_call_stream("c1", "echo 1", usage=100),
+            _final_stream("done"),
+        ],
+    )
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=main_module.make_console(file=StringIO(), width=80),
+        context_limit=100000,
+        session=session,
+    )
+    assert len(client.completions.calls) == 2
+    assert all(event["type"] != "compaction" for event in session.events)
+
+
+def test_run_agent_no_compaction_without_context_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_execute_tool(monkeypatch, result="out")
+    client = FakeChatClient(
+        [
+            _tool_call_stream("c1", "echo 1", usage=999999),
+            _final_stream("done"),
+        ],
+    )
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=main_module.make_console(file=StringIO(), width=80),
+        session=SessionStore(tmp_path / "s.jsonl"),
+    )
+    assert len(client.completions.calls) == 2
+
+
+def test_maybe_compact_noop_without_middle() -> None:
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+    ]
+    console = main_module.make_console(file=StringIO(), width=80)
+    _maybe_compact(
+        console,
+        cast("Any", FakeChatClient([])),
+        "test-model",
+        messages,
+        None,
+        step_timeout=0,
+        context_limit=1000,
+        context_used=999,
+        pending_tool_tokens=[],
+        sleep=time.sleep,
+    )
+    assert len(messages) == 2
+
+
+def test_maybe_compact_failure_keeps_history(tmp_path: Path) -> None:
+    # The compaction request itself fails: history is left untouched
+    # and the failure is only shown as a warning.
+    client = FakeChatClient([ValueError("proxy down")], supports_streaming=False)
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+    ]
+    session = SessionStore(tmp_path / "s.jsonl")
+    console = main_module.make_console(file=StringIO(), width=80)
+    _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        session,
+        step_timeout=0,
+        context_limit=1000,
+        context_used=999,
+        pending_tool_tokens=[5],
+        sleep=lambda _s: None,
+    )
+    assert len(messages) == 7
+    assert all(event["type"] != "compaction" for event in session.events)
+    stream = cast("StringIO", console.file)
+    assert "Compaction failed" in stream.getvalue()
+
+
+def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> None:
+    # After a first compaction the session holds a summary; the next
+    # compaction request must carry it and only the new events.
+    session = SessionStore(tmp_path / "s.jsonl")
+    session.record_compaction("previous summary", compacted_count=2)
+    session.append("user", "new turn")
+    client = FakeChatClient([[_chunk(content="merged summary")]])
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
+    ]
+    console = main_module.make_console(file=StringIO(), width=80)
+    _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        session,
+        step_timeout=0,
+        context_limit=1000,
+        context_used=999,
+        pending_tool_tokens=[],
+        sleep=time.sleep,
+    )
+    request = client.completions.calls[0]["messages"]
+    assert len(request) == 3
+    assert "previous summary" in cast("str", request[1]["content"])
+    assert "[user] new turn" in cast("str", request[2]["content"])
+    assert len(messages) == 7
+    assert session.events[-1]["type"] == "compaction"
+    assert cast("dict[str, Any]", session.events[-1]["payload"])["summary"] == (
+        "merged summary"
+    )
+
+
+def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
+    client = FakeChatClient([[_chunk(content="   ")]])
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
+    ]
+    console = main_module.make_console(file=StringIO(), width=80)
+    _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        SessionStore(tmp_path / "s.jsonl"),
+        step_timeout=0,
+        context_limit=1000,
+        context_used=999,
+        pending_tool_tokens=[],
+        sleep=time.sleep,
+    )
+    assert len(messages) == 9
+
+
+def test_maybe_compact_without_session_uses_no_events() -> None:
+    client = FakeChatClient([[_chunk(content="summary")]])
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
+    ]
+    pending: list[int] = [7]
+    console = main_module.make_console(file=StringIO(), width=80)
+    _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        None,
+        step_timeout=1800.0,
+        context_limit=1000,
+        context_used=999,
+        pending_tool_tokens=pending,
+        sleep=time.sleep,
+    )
+    # Middle (5 messages) replaced by one summary; recent 4 kept.
+    assert len(messages) == 7
+    assert messages[2]["role"] == "system"
+    assert "[Context compaction summary]" in cast("str", messages[2]["content"])
+    assert pending == []
+    assert client.completions.calls[0]["timeout"] == 1800.0
+
+
+def test_run_agent_resume_replays_initial_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_execute_tool(monkeypatch, result="out")
+    initial: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "original"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a"}),
+    ]
+    client = FakeChatClient([_final_stream("done")])
+    run_agent(
+        client,
+        "test-model",
+        "ignored task",
+        step_timeout=0,
+        console=main_module.make_console(file=StringIO(), width=80),
+        session=SessionStore(tmp_path / "s.jsonl"),
+        initial_messages=initial,
+        resume=True,
+    )
+    assert client.completions.calls[0]["messages"] == initial
+
+
+def test_run_agent_resume_without_initial_messages_starts_fresh(
+    tmp_path: Path,
+) -> None:
+    client = FakeChatClient([_final_stream("done")])
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=main_module.make_console(file=StringIO(), width=80),
+        session=SessionStore(tmp_path / "s.jsonl"),
+        resume=True,
+    )
+    assert client.completions.calls[0]["messages"] == [
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "task"},
+    ]
+
+
+def test_main_session_deleted_on_clean_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        [],
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    assert main_module.main([]) == 0
+    assert not (tmp_path / "session.jsonl").exists()
+    assert agent_calls[0]["session"] is not None
+    assert agent_calls[0]["resume"] is False
+    assert agent_calls[0]["initial_messages"] is None
+
+
+def test_main_resume_prompt_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session_path = tmp_path / "session.jsonl"
+    session_path.write_text(
+        '{"type": "system", "payload": {"role": "system", "content": ""}}\n'
+        '{"type": "user", "payload": {"role": "user", "content": "old goal"}}\n',
+        encoding="utf-8",
+    )
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        [],
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    assert main_module.main([], input_fn=lambda _p: "y") == 0
+    assert agent_calls[0]["resume"] is True
+    assert agent_calls[0]["initial_messages"] == [
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "old goal"},
+    ]
+    assert "Resuming session" in capsys.readouterr().out
+    assert not session_path.exists()  # deleted on clean exit
+
+
+def test_main_resume_prompt_declined_starts_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session_path = tmp_path / "session.jsonl"
+    session_path.write_text(
+        '{"type": "user", "payload": {"role": "user", "content": "old"}}\n',
+        encoding="utf-8",
+    )
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        [],
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    assert main_module.main([], input_fn=lambda _p: "n") == 0
+    assert agent_calls[0]["resume"] is False
+    assert agent_calls[0]["initial_messages"] is None
+    assert not session_path.exists()
+
+
+def test_main_session_argument_overrides_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        [],
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    custom = tmp_path / "custom.jsonl"
+    assert main_module.main(["--session", str(custom)]) == 0
+    assert agent_calls[0]["session"].path == custom
+    assert not custom.exists()
+
+
+def test_main_session_parameter_overrides_argument(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        [],
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    via_param = tmp_path / "param.jsonl"
+    assert (
+        main_module.main(
+            ["--session", str(tmp_path / "arg.jsonl")], session_file=via_param
+        )
+        == 0
+    )
+    assert agent_calls[0]["session"].path == via_param

@@ -820,6 +820,88 @@ def test_count_tokens() -> None:
     assert count_tokens("word " * 100) >= 100
 
 
+def test_count_tokens_special_tokens_are_ordinary_text() -> None:
+    """Regression: special-token literals must not raise or collapse.
+
+    tiktoken's ``encode`` raises ``ValueError`` on the exact
+    special-token spellings (e.g. ``< |endoftext|>``), and
+    ``allowed_special="all"`` collapses each to a single token. Tool
+    output is data, so each literal must be counted as ordinary BPE
+    text — 7 tokens for ``< |endoftext|>``, not 1 or an exception.
+    """
+    for token in (
+        "< |endoftext|>",
+        "< |endofprompt|>",
+        "< |fim_prefix|>",
+        "< |fim_middle|>",
+        "< |fim_suffix|>",
+    ):
+        assert count_tokens(token) == 7
+        assert count_tokens(f"hello {token} world") == 9
+        assert count_tokens(f"{token} {token}") == 14
+
+
+class _BrokenEncoder:
+    """Encoder fake whose ``encode`` always fails (like a bad BPE table)."""
+
+    def encode(self, _text: str, **_kwargs: Any) -> list[int]:  # noqa: ANN401
+        raise ValueError("boom")
+
+
+def _broken_encoder() -> _BrokenEncoder:
+    return _BrokenEncoder()
+
+
+def test_count_tokens_encode_failure_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken encoder degrades to the char estimate, never raises."""
+    monkeypatch.setattr(tool_module, "_get_encoder", _broken_encoder)
+    assert count_tokens("abcd") == 1
+    assert count_tokens("hello world") == 2  # len("hello world") // 4
+
+
+def test_truncate_tool_output_with_special_tokens() -> None:
+    """Truncating output containing special tokens must not raise."""
+    text = "< |endoftext|> " * 20
+    truncated = truncate_tool_output(text, max_tokens=5)
+    assert truncated.startswith("< |endoftext")
+    assert "[output truncated" in truncated
+    assert "tokens (limit: 5 tokens)" in truncated
+    # Within budget the text is returned unchanged, not re-encoded.
+    assert truncate_tool_output("< |endoftext|>") == "< |endoftext|>"
+    # Truncation stays idempotent.
+    assert truncate_tool_output(truncated, max_tokens=5) == truncated
+
+
+def test_truncate_tool_output_encode_failure_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken encoder falls back to character-based truncation."""
+    monkeypatch.setattr(tool_module, "_get_encoder", _broken_encoder)
+    truncated = truncate_tool_output("abcdefghij" * 100, max_tokens=10)
+    assert truncated.startswith("abcdefghij")
+    assert "[output truncated" in truncated
+
+
+def test_execute_tool_does_not_raise_on_special_tokens() -> None:
+    """Regression for the crash in failure.log: ``run_shell`` output
+    containing ``< |endoftext|>`` used to propagate a ``ValueError``
+    out of ``execute_tool`` (via ``truncate_tool_output``)."""
+    result = execute_tool("run_shell", {"command": "printf '< |endoftext|>\\n'"})
+    assert "< |endoftext|>" in result
+    assert not result.startswith("Error executing")
+
+
+def test_execute_tool_truncates_special_token_flood(tmp_path: Path) -> None:
+    """Over-budget output made only of special tokens is truncated."""
+    path = tmp_path / "specials.txt"
+    path.write_text("< |endoftext|> " * 3000, encoding="utf-8")
+    result = execute_tool("read_file", {"path": str(path)})
+    assert is_truncated_output(result)
+    assert "[output truncated" in result
+
+
 def test_get_encoder_failure_degrades_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tool_module, "_ENCODER_CACHE", tool_module._ENCODER_UNSET)  # noqa: SLF001
 

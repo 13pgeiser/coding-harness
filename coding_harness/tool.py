@@ -363,14 +363,41 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
 
 
+def _encode_ordinary(encoder: Any, text: str) -> list[int] | None:  # noqa: ANN401
+    """Encode ``text`` as ordinary BPE tokens, or ``None`` on failure.
+
+    ``disallowed_special=()`` encodes special-token literals such as
+    ``<|endoftext|>`` as ordinary text instead of raising ``ValueError``
+    (the default) or collapsing them to a single special token
+    (``allowed_special="all"``): tool output is data the model reads,
+    so its cost must be measured as written. A failing encoder
+    degrades to ``None`` so callers fall back to the character
+    estimate instead of failing the tool call.
+    """
+    try:
+        return encoder.encode(text, disallowed_special=())
+    except Exception:  # noqa: BLE001 -- degrade to the char estimate
+        return None
+
+
 def count_tokens(text: str) -> int:
-    """Count tokens in ``text`` with tiktoken (fallback: char estimate)."""
+    """Count tokens in ``text`` with tiktoken (fallback: char estimate).
+
+    Special-token literals in the text (e.g. ``<|endoftext|>``) are
+    ordinary data, not control tokens, so they are encoded as normal
+    BPE tokens and never raise. If the encoder is unavailable or
+    fails, the character estimate is used instead of failing the
+    caller.
+    """
     if not text:
         return 0
     encoder = _get_encoder()
     if encoder is None:
         return _estimate_tokens(text)
-    return len(encoder.encode(text))
+    tokens = _encode_ordinary(encoder, text)
+    if tokens is None:
+        return _estimate_tokens(text)
+    return len(tokens)
 
 
 def is_truncated_output(text: str) -> bool:
@@ -395,11 +422,12 @@ def truncate_tool_output(text: str, *, max_tokens: int = MAX_TOOL_TOKENS) -> str
     if total <= max_tokens:
         return text
     encoder = _get_encoder()
-    if encoder is None:
+    tokens = None if encoder is None else _encode_ordinary(encoder, text)
+    if tokens is None:
         keep = max(0, (max_tokens - 1) * 4)
         body = text[:keep]
     else:
-        body = encoder.decode(encoder.encode(text)[:max_tokens])
+        body = encoder.decode(tokens[:max_tokens])
     return (
         f"{body}\n{TRUNCATION_MARKER} by the harness: the original output "
         f"was {total} tokens (limit: {max_tokens} tokens); the remainder "

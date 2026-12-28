@@ -18,6 +18,12 @@ Minimal coding harness.
   `MAX_TOOL_TOKENS=16384` tokens (counted with tiktoken `cl100k_base`,
   falling back to a character estimate when the encoder is
   unavailable) and appends a notice naming the original token count.
+  Token counting encodes special-token literals (e.g. `< |endoftext|>`)
+  as ordinary BPE text via `disallowed_special=()` — never raising and
+  never collapsing them to a single special token — and degrades to
+  the character estimate if encoding fails, so `count_tokens` /
+  `truncate_tool_output` (and `compaction.tool_result_tokens`, which
+  wraps it) never raise on arbitrary tool output.
   `coding_harness/main.py` contains the agent loop, CLI parsing, and
   model resolution, and `python -m coding_harness` (via
   `coding_harness/__main__.py`) is the entry point. `main()` lists the
@@ -65,6 +71,25 @@ Minimal coding harness.
   flagged with a yellow `warning_panel` for the user (the model
   sees the notice inside the result). Outside Docker, `main()` shows a warning banner
   held for 2 seconds before continuing.
+- `coding_harness/compaction.py` contains client-side context
+  compaction: when the proxy-reported usage (plus the tiktoken
+  estimate of tool output since the last report) reaches 80% of the
+  context limit (`COMPACTION_RATIO`) or leaves fewer than 24000
+  tokens (`COMPACTION_MIN_REMAINING`), the middle of the history is
+  summarised by a separate stateless completion (no tools, long
+  timeout) built from the session event log since the last
+  compaction, and replaced by a single summary message. The system
+  prompt and initial goal are protected and the most recent 4
+  messages are kept verbatim; the recent slice is enlarged so a
+  tool-call pair is never split (`adjust_boundary`). A failed
+  summarisation leaves the history untouched.
+- `coding_harness/session.py` contains the resumable session log:
+  `SessionStore` appends every exchange as one JSON object per line
+  (JSONL) with atomic rewrites; `main()` asks whether to resume an
+  existing file (replaying it via `replay_events`) and deletes the
+  file on clean exit, so a crash or Ctrl-C leaves it behind for the
+  next start. `--session`/`--session-file` selects the path
+  (default `session.jsonl`).
 - `tests/` contains the pytest suite for the package (fakes, no network):
   `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
   `main.py`, `tests/test_ui.py` covers `ui.py`, and
@@ -88,7 +113,7 @@ Runtime dependencies are in `requirements.txt`; dev-only dependencies
 
 ## Command line parameters
 
-Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS]"`
+Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--session PATH]"`
 
 - `--base-url` (alias `--base_url`): base URL of the OpenAI-compatible
   proxy. Default: `http://localhost:9931/v1`.
@@ -97,5 +122,9 @@ Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS]
 - `--step-timeout` (alias `--step_timeout`): seconds allowed for one
   agent step (model request plus stream consumption, or one tool
   execution) before it is cancelled. Default: `1800`. `0` disables it.
+- `--session` (alias `--session-file`): session event log to resume
+  from / record into. Default: `session.jsonl` in the current
+  directory. If the file already exists the user is asked whether to
+  resume it; the file is deleted on clean exit.
 
 When commiting, add "Co-authored-by: <your name>"

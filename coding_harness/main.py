@@ -18,7 +18,19 @@ from openai import (
     OpenAIError,
 )
 
+from .compaction import (
+    COMPACTION_MIN_REMAINING,
+    COMPACTION_RATIO,
+    KEEP_RECENT_MESSAGES,
+    build_compaction_request,
+    build_summary_message,
+    compaction_timeout,
+    needs_compaction,
+    split_for_compaction,
+    tool_result_tokens,
+)
 from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
+from .session import DEFAULT_SESSION_FILE, SessionStore, replay_events
 from .tool import SHELL_TIMEOUT_SECONDS, execute_tool, tool_names, tools
 from .ui import (
     MAX_TOOL_LINES,
@@ -31,25 +43,30 @@ from .ui import (
     render_tool_call,
     render_tool_result,
     warn_if_not_in_docker,
+    warning_panel,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from openai.types.chat import (
-        ChatCompletionAssistantMessageParam,
         ChatCompletionMessageParam,
         ChatCompletionToolUnionParam,
     )
     from rich.console import Console
 
 __all__ = [
+    "COMPACTION_MIN_REMAINING",
+    "COMPACTION_RATIO",
     "DEFAULT_BASE_URL",
+    "DEFAULT_SESSION_FILE",
     "DEFAULT_STEP_TIMEOUT",
+    "KEEP_RECENT_MESSAGES",
     "MAX_TOOL_LINES",
     "RETRY_DELAYS",
     "LoopDetection",
     "LoopGuard",
+    "SessionStore",
     "StepTimeoutError",
     "execute_tool",
     "main",
@@ -79,14 +96,15 @@ class StepTimeoutError(TimeoutError):
 class _Completions(Protocol):
     """Structural type for ``client.chat.completions`` (SDK or test fake)."""
 
-    def create(
+    def create(  # noqa: PLR0913
         self,
         *,
         model: str,
         messages: Iterable[ChatCompletionMessageParam],
-        tools: Iterable[ChatCompletionToolUnionParam],
+        tools: Iterable[ChatCompletionToolUnionParam] | None = None,
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:  # noqa: ANN401
         """Create a chat completion (or a stream of chunks)."""
         ...
@@ -235,10 +253,22 @@ def _accumulate_tool_call(by_index: dict[int, _ToolCall], delta: object) -> None
             entry.arguments += getattr(function, "arguments", "")
 
 
+def _append_message(
+    messages: list[ChatCompletionMessageParam],
+    session: SessionStore | None,
+    message: dict[str, Any],
+) -> None:
+    """Append ``message`` to the history and record it in the session log."""
+    messages.append(cast("ChatCompletionMessageParam", message))
+    if session is not None:
+        session.record_message(message)
+
+
 def _guard_block_result(
     console: Console,
     detection: LoopDetection,
     messages: list[ChatCompletionMessageParam],
+    session: SessionStore | None = None,
 ) -> None:
     """Show a guard intervention in red and feed it back as a system message.
 
@@ -248,18 +278,17 @@ def _guard_block_result(
     can pick a different approach.
     """
     console.print(guard_panel(format_detection(detection)))
-    messages.append(
-        cast(
-            "ChatCompletionMessageParam",
-            {
-                "role": "system",
-                "content": (
-                    "LOOP DETECTED — intervention: "
-                    + format_detection(detection)
-                    + " Do not repeat the blocked action."
-                ),
-            },
-        ),
+    _append_message(
+        messages,
+        session,
+        {
+            "role": "system",
+            "content": (
+                "LOOP DETECTED — intervention: "
+                + format_detection(detection)
+                + " Do not repeat the blocked action."
+            ),
+        },
     )
 
 
@@ -313,6 +342,27 @@ def run_with_timeout(
     return outcome.get("result")
 
 
+def _record_tool_result(
+    messages: list[ChatCompletionMessageParam],
+    session: SessionStore | None,
+    call: _ToolCall,
+    result: str,
+    pending_tool_tokens: list[int] | None,
+) -> None:
+    """Append one tool result and track its token estimate."""
+    _append_message(
+        messages,
+        session,
+        {
+            "role": "tool",
+            "tool_call_id": call.id,
+            "content": result,
+        },
+    )
+    if pending_tool_tokens is not None:
+        pending_tool_tokens.append(tool_result_tokens(result))
+
+
 def _execute_tool_calls(  # noqa: PLR0913
     console: Console,
     step: int,
@@ -322,6 +372,8 @@ def _execute_tool_calls(  # noqa: PLR0913
     *,
     step_timeout: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    session: SessionStore | None = None,
+    pending_tool_tokens: list[int] | None = None,
 ) -> None:
     """Execute function tool calls, rendering each call and result.
 
@@ -353,21 +405,12 @@ def _execute_tool_calls(  # noqa: PLR0913
                 "arguments as a JSON object."
             )
             render_tool_result(console, func_name, {}, result)
-            messages.append(
-                cast(
-                    "ChatCompletionMessageParam",
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": result,
-                    },
-                ),
-            )
+            _record_tool_result(messages, session, call, result, pending_tool_tokens)
             continue
         if guard is not None:
             detection = guard.check(func_name, func_args)
             if detection is not None:
-                _guard_block_result(console, detection, messages)
+                _guard_block_result(console, detection, messages, session)
                 continue
             guard.note_mutation(func_name, func_args)
         render_tool_call(console, func_name, func_args, step=step)
@@ -382,20 +425,11 @@ def _execute_tool_calls(  # noqa: PLR0913
         except StepTimeoutError as exc:
             result = f"Error executing {func_name}: {exc}"
         render_tool_result(console, func_name, func_args, result)
-        messages.append(
-            cast(
-                "ChatCompletionMessageParam",
-                {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": result,
-                },
-            ),
-        )
+        _record_tool_result(messages, session, call, result, pending_tool_tokens)
         if guard is not None:
             detection = guard.observe_result(func_name, func_args, result)
             if detection is not None:
-                _guard_block_result(console, detection, messages)
+                _guard_block_result(console, detection, messages, session)
                 prune_messages(cast("list[dict[str, Any]]", messages), keep=1)
 
 
@@ -418,27 +452,37 @@ def _is_transient_error(exc: Exception) -> bool:
     return False
 
 
-def _request_once(
+def _request_once(  # noqa: PLR0913
     client: _ChatClient,
     model: str,
     messages: list[ChatCompletionMessageParam],
     *,
     streaming: bool,
+    request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
+    timeout: float | None = None,
 ) -> Any:  # noqa: ANN401
-    """Issue one request, streaming or not."""
+    """Issue one request, streaming or not.
+
+    ``request_tools`` defaults to the agent's tool list; compaction
+    passes ``None`` (no tools — a stateless summary, not an agent
+    step). ``timeout`` overrides the client's request timeout when
+    given (compaction gets a long one; see :func:`compaction_timeout`).
+    """
     if streaming:
         return client.chat.completions.create(
             model=model,
             messages=messages,
-            tools=tools,
+            tools=request_tools,
             stream=True,
             stream_options={"include_usage": True},
+            timeout=timeout,
         )
     return client.chat.completions.create(
         model=model,
         messages=messages,
-        tools=tools,
+        tools=request_tools,
         stream=False,
+        timeout=timeout,
     )
 
 
@@ -450,6 +494,8 @@ def _request_response(  # noqa: PLR0913
     console: Console | None = None,
     sleep: Callable[[float], None] = time.sleep,
     retry_delays: tuple[float, ...] = RETRY_DELAYS,
+    request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
+    timeout: float | None = None,
 ) -> Any:  # noqa: ANN401
     """Request one response, preferring a stream with usage.
 
@@ -472,7 +518,14 @@ def _request_response(  # noqa: PLR0913
     attempt = 0
     while True:
         try:
-            return _request_once(client, model, messages, streaming=True)
+            return _request_once(
+                client,
+                model,
+                messages,
+                streaming=True,
+                request_tools=request_tools,
+                timeout=timeout,
+            )
         except Exception as exc:  # noqa: PERF203 -- classify before retrying
             if isinstance(exc, OpenAIError):
                 # API errors: transient ones are retried as-is, permanent
@@ -487,7 +540,14 @@ def _request_response(  # noqa: PLR0913
                 # non-streaming request; a transient failure there is
                 # retried the same way.
                 try:
-                    return _request_once(client, model, messages, streaming=False)
+                    return _request_once(
+                        client,
+                        model,
+                        messages,
+                        streaming=False,
+                        request_tools=request_tools,
+                        timeout=timeout,
+                    )
                 except Exception as fallback_exc:
                     if isinstance(fallback_exc, OpenAIError) and _is_transient_error(
                         fallback_exc,
@@ -609,6 +669,8 @@ def _fetch_step(  # noqa: PLR0913
     *,
     step_timeout: float | None,
     sleep: Callable[[float], None],
+    request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
+    request_timeout: float | None = None,
 ) -> tuple[str, list[_ToolCall], Any, int | None]:
     """Fetch and parse one model response within the step timeout.
 
@@ -618,11 +680,19 @@ def _fetch_step(  # noqa: PLR0913
     once it passes). A :class:`StepTimeoutError` propagates to
     :func:`run_agent`, which reports it and ends the run. Transient
     request failures are retried inside :func:`_request_response`.
+
+    ``request_tools``/``request_timeout`` let compaction reuse this
+    path as a stateless, tool-less, long-timeout summary call.
     """
     response_or_stream = run_with_timeout(
         _request_response,
         (client, model, messages),
-        {"console": console, "sleep": sleep},
+        {
+            "console": console,
+            "sleep": sleep,
+            "request_tools": request_tools,
+            "timeout": request_timeout,
+        },
         timeout=step_timeout,
         sleep=sleep,
     )
@@ -636,6 +706,102 @@ def _fetch_step(  # noqa: PLR0913
     return _consume_stream(console, response_or_stream, deadline=deadline)
 
 
+def _maybe_compact(  # noqa: PLR0913
+    console: Console,
+    client: _ChatClient,
+    model: str,
+    messages: list[ChatCompletionMessageParam],
+    session: SessionStore | None,
+    *,
+    step_timeout: float | None,
+    context_limit: int | None,
+    context_used: int | None,
+    pending_tool_tokens: list[int],
+    sleep: Callable[[float], None],
+) -> None:
+    """Compact the history when the proxy-reported usage is near the limit.
+
+    A no-op unless :func:`needs_compaction` triggers and there is a
+    middle slice to summarise. The summary is requested statelessly
+    (no tools, long timeout) from the session events since the last
+    compaction; on success the middle slice is replaced by a single
+    summary message, the compaction is recorded in the session log,
+    and the pending tool-output estimate is cleared. A failed
+    summarisation leaves the history untouched (the next step simply
+    retries the check) and is shown as a warning panel.
+    """
+    if not needs_compaction(
+        context_used=context_used,
+        context_limit=context_limit,
+        pending_tool_tokens=sum(pending_tool_tokens),
+    ):
+        return
+    middle, recent = split_for_compaction(messages)
+    if not middle:
+        return
+    previous_summary: str | None = None
+    since_compaction: int | None = None
+    if session is not None:
+        since_compaction = session.last_compaction_index()
+        events = session.events
+        for event in reversed(events):
+            if event.get("type") == "compaction":
+                payload = event.get("payload")
+                previous_summary = (
+                    payload.get("summary")
+                    if isinstance(payload, dict)
+                    and isinstance(payload.get("summary"), str)
+                    else None
+                )
+                break
+    else:
+        events = []
+    request = build_compaction_request(
+        events,
+        previous_summary=previous_summary,
+        since_compaction=since_compaction,
+    )
+    try:
+        with elapsed_spinner(console, "Compacting context…"):
+            content, _tool_calls, _assistant_message, _usage = _fetch_step(
+                console,
+                client,
+                model,
+                request,
+                step_timeout=compaction_timeout(step_timeout),
+                sleep=sleep,
+                request_tools=None,
+                request_timeout=compaction_timeout(step_timeout),
+            )
+    except Exception as exc:  # noqa: BLE001 -- compaction must never stop the run
+        console.print(
+            warning_panel(
+                f"Context compaction failed ({exc}); continuing with the full history.",
+                title="Compaction failed",
+            ),
+        )
+        return
+    summary = content.strip()
+    if not summary:
+        return
+    prefix_len = len(messages) - len(middle) - len(recent)
+    summary_message = build_summary_message(summary)
+    messages[prefix_len : prefix_len + len(middle)] = [
+        cast("ChatCompletionMessageParam", summary_message),
+    ]
+    if session is not None:
+        session.record_message(summary_message)
+        session.record_compaction(summary, compacted_count=len(middle))
+    pending_tool_tokens.clear()
+    console.print(
+        warning_panel(
+            f"Compacted {len(middle)} message(s) into a summary "
+            f"({context_used} of {context_limit} tokens used).",
+            title="Context compacted",
+        ),
+    )
+
+
 # The agent loop
 def run_agent(  # noqa: PLR0913
     client: _ChatClient,
@@ -646,6 +812,9 @@ def run_agent(  # noqa: PLR0913
     console: Console | None = None,
     context_limit: int | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    session: SessionStore | None = None,
+    initial_messages: list[ChatCompletionMessageParam] | None = None,
+    resume: bool = False,
 ) -> None:
     """Run the agent loop until the model stops calling tools.
 
@@ -669,15 +838,31 @@ def run_agent(  # noqa: PLR0913
     oscillations and repeated error signatures are detected, and each
     intervention is shown in a red panel and fed back to the model as
     a system message.
+
+    When the proxy-reported usage reaches 80% of ``context_limit``
+    (or fewer than 24000 tokens remain), the middle of the history
+    is summarised by a separate stateless completion and replaced by
+    a single summary message, keeping the system prompt, the initial
+    goal and the most recent messages verbatim. When ``session`` is
+    given, every exchange is recorded in its event log; with
+    ``resume`` the loop continues from ``initial_messages`` instead
+    of a fresh history.
     """
     if console is None:
         console = make_console()
     guard = LoopGuard()
-    messages: list[ChatCompletionMessageParam] = [
-        {"role": "system", "content": ""},
-        {"role": "user", "content": task},
-    ]
+    if resume and initial_messages:
+        messages: list[ChatCompletionMessageParam] = list(initial_messages)
+    else:
+        messages = [
+            cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+            cast("ChatCompletionMessageParam", {"role": "user", "content": task}),
+        ]
+        if session is not None:
+            for message in messages:
+                session.record_message(cast("dict[str, Any]", message))
     context_used: int | None = None
+    pending_tool_tokens: list[int] = []
     step = 0
     while True:
         step += 1
@@ -697,8 +882,11 @@ def run_agent(  # noqa: PLR0913
             return
         if usage is not None:
             context_used = usage
-        messages.append(
-            cast("ChatCompletionAssistantMessageParam", assistant_message),
+            pending_tool_tokens.clear()
+        _append_message(
+            messages,
+            session,
+            cast("dict[str, Any]", assistant_message),
         )
 
         # If the model didn't call a tool, it's finished and replying to the user
@@ -716,6 +904,20 @@ def run_agent(  # noqa: PLR0913
             messages,
             guard=guard,
             step_timeout=step_timeout,
+            sleep=sleep,
+            session=session,
+            pending_tool_tokens=pending_tool_tokens,
+        )
+        _maybe_compact(
+            console,
+            client,
+            model,
+            messages,
+            session,
+            step_timeout=step_timeout,
+            context_limit=context_limit,
+            context_used=context_used,
+            pending_tool_tokens=pending_tool_tokens,
             sleep=sleep,
         )
 
@@ -746,6 +948,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Seconds allowed for one agent step (model request plus stream "
         f"consumption, or one tool execution) before it is cancelled "
         f"(default: {DEFAULT_STEP_TIMEOUT:g}). 0 disables the timeout.",
+    )
+    parser.add_argument(
+        "--session",
+        "--session-file",
+        dest="session_file",
+        default=None,
+        help="Session event log to resume from / record into. Defaults to "
+        f"'{DEFAULT_SESSION_FILE}' when a session file exists in the "
+        "current directory (the user is asked whether to resume it); "
+        "pass an explicit path to always record. The file is deleted on "
+        "clean exit and left behind after a crash for the next start.",
     )
     return parser.parse_args(argv)
 
@@ -816,8 +1029,42 @@ def resolve_context_limit(
     return None
 
 
-def main(argv: list[str] | None = None, *, console: Console | None = None) -> int:
-    """Run the harness: resolve the model and start the agent loop."""
+def _prompt_resume(
+    path: Path,
+    *,
+    input_fn: Callable[[str], str] | None = None,
+) -> bool:
+    """Ask whether to resume an existing session file; default is no.
+
+    ``input_fn`` defaults to the builtin ``input`` resolved at call
+    time (so tests can monkeypatch ``builtins.input``). ``EOFError``
+    (e.g. piped stdin) counts as declining; ``KeyboardInterrupt``
+    propagates, leaving the session file untouched.
+    """
+    prompt_fn = input_fn if input_fn is not None else input
+    try:
+        answer = prompt_fn(f"Found existing session file {path}. Resume? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    console: Console | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    session_file: str | Path | None = None,
+) -> int:
+    """Run the harness: resolve the model and start the agent loop.
+
+    The session event log (``--session`` path, default
+    ``session.jsonl``) is recorded into during the run. If the file
+    already exists when the harness starts, the user is asked whether
+    to resume from it; a resumed run replays the recorded exchanges
+    instead of starting fresh. The file is deleted on clean exit; a
+    crash, Ctrl-C or SIGTERM leaves it behind for the next start.
+    """
     args = parse_args(argv)
     if console is None:
         console = make_console()
@@ -849,6 +1096,20 @@ def main(argv: list[str] | None = None, *, console: Console | None = None) -> in
     prompt += "Read AGENTS.md if it exists.\n"
     prompt += "Implement TASK.md if it exists.\n"
     console.print(prompt)
+    session_path = Path(session_file or args.session_file or DEFAULT_SESSION_FILE)
+    session = SessionStore(session_path)
+    resume = False
+    initial_messages: list[ChatCompletionMessageParam] | None = None
+    if session.exists:
+        resume = _prompt_resume(session_path, input_fn=input_fn)
+        if resume:
+            initial_messages = replay_events(session.events)
+            console.print(
+                f"Resuming session from {session_path} "
+                f"({len(initial_messages)} message(s) replayed).",
+            )
+        else:
+            session.delete()
     run_agent(
         cast("_ChatClient", client),
         model,
@@ -856,7 +1117,13 @@ def main(argv: list[str] | None = None, *, console: Console | None = None) -> in
         step_timeout=args.step_timeout,
         console=console,
         context_limit=context_limit,
+        session=session,
+        initial_messages=initial_messages,
+        resume=resume,
     )
+    # Clean exit: the session log is no longer needed. An exception
+    # (crash, Ctrl-C, SIGTERM) skips this, leaving the file behind.
+    session.delete()
     return 0
 
 
