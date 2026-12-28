@@ -8,4 +8,4 @@ if [ ! -x ./venv/bin/python ]; then
 	./venv/bin/pip install -r requirements.txt
 fi
 
-./venv/bin/python main.py $@
+./venv/bin/python main.py "$@"
