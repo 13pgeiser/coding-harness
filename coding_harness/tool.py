@@ -10,11 +10,15 @@ input or impossible operations instead of failing silently.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+
+import tiktoken
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,19 +27,36 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_READ_LINES",
+    "MAX_TOOL_TOKENS",
+    "SHELL_TIMEOUT_SECONDS",
+    "TRUNCATION_MARKER",
     "ToolError",
+    "count_tokens",
     "edit_file",
     "execute_tool",
+    "is_truncated_output",
     "read_file",
     "run_shell",
     "tool_names",
     "tools",
+    "truncate_tool_output",
     "write_file",
 ]
 
 #: Maximum number of lines a single ``read_file`` call may return.
 MAX_READ_LINES = 2000
-_SHELL_TIMEOUT_SECONDS = 240
+#: Maximum number of tokens a single tool result may carry into the
+#: conversation. Larger results are truncated (see
+#: :func:`truncate_tool_output`) so one runaway command cannot flood
+#: the context.
+MAX_TOOL_TOKENS = 16384
+#: Seconds a ``run_shell`` command may run before its whole process
+#: group is killed (SIGKILL) and the partial output is reported.
+SHELL_TIMEOUT_SECONDS = 240
+#: Marker prefix in the notice appended to a truncated tool result.
+TRUNCATION_MARKER = "[output truncated"
+_ENCODER_UNSET = object()
+_ENCODER_CACHE: Any = _ENCODER_UNSET
 
 
 class ToolError(ValueError):
@@ -49,7 +70,11 @@ tools: list[ChatCompletionToolUnionParam] = [
         "function": {
             "name": "run_shell",
             "description": (
-                "Execute a shell command (e.g., run python scripts, pytest, ls, git)."
+                "Execute a shell command (e.g., run python scripts, pytest, ls, git). "
+                f"Commands run in their own process group and are killed (SIGKILL, "
+                f"whole group) after {SHELL_TIMEOUT_SECONDS}s; partial output and "
+                "the exit code are still reported. Output is truncated to "
+                f"{MAX_TOOL_TOKENS} tokens."
             ),
             "parameters": {
                 "type": "object",
@@ -57,6 +82,13 @@ tools: list[ChatCompletionToolUnionParam] = [
                     "command": {
                         "type": "string",
                         "description": "The bash command to run",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": (
+                            "Optional per-call timeout in seconds "
+                            f"(default: {SHELL_TIMEOUT_SECONDS})."
+                        ),
                     },
                 },
                 "required": ["command"],
@@ -304,21 +336,158 @@ def _atomic_write_text(path: Path, content: str) -> None:
 # 3. Tool implementations ----------------------------------------------------
 
 
-def run_shell(command: str) -> str:
-    """Run a shell command and return its stdout and stderr."""
-    text = _require_string(command, name="command")
+def _get_encoder() -> Any:  # noqa: ANN401
+    """Return a cached tiktoken encoder, or ``None`` if unavailable.
+
+    ``cl100k_base`` is used because the proxy serves arbitrary models
+    (not necessarily OpenAI ones) and it is the most widely supported
+    encoding; token counts are a budget heuristic, not an exact
+    per-model accounting. The encoder is loaded lazily and cached: a
+    failure (e.g. no network to fetch the encoding data) degrades to
+    ``None``, in which case token counting and truncation fall back to
+    an approximate character-based estimate instead of failing the
+    tool call.
+    """
+    global _ENCODER_CACHE  # noqa: PLW0603 -- process-wide cache, by design
+    if _ENCODER_CACHE is not _ENCODER_UNSET:
+        return _ENCODER_CACHE
     try:
-        result = subprocess.run(  # noqa: S602 -- run_shell is intentionally a shell
+        _ENCODER_CACHE = tiktoken.get_encoding("cl100k_base")
+    except Exception:  # noqa: BLE001 -- degrade to a fallback estimate
+        _ENCODER_CACHE = None
+    return _ENCODER_CACHE
+
+
+def _estimate_tokens(text: str) -> int:
+    """Estimate tokens without an encoder: ~4 characters per token."""
+    return max(1, len(text) // 4) if text else 0
+
+
+def count_tokens(text: str) -> int:
+    """Count tokens in ``text`` with tiktoken (fallback: char estimate)."""
+    if not text:
+        return 0
+    encoder = _get_encoder()
+    if encoder is None:
+        return _estimate_tokens(text)
+    return len(encoder.encode(text))
+
+
+def is_truncated_output(text: str) -> bool:
+    """Return ``True`` if ``text`` already carries a truncation marker."""
+    return TRUNCATION_MARKER in text
+
+
+def truncate_tool_output(text: str, *, max_tokens: int = MAX_TOOL_TOKENS) -> str:
+    """Truncate ``text`` to at most ``max_tokens`` tokens, if needed.
+
+    Text within budget is returned unchanged. Over-budget text is cut
+    on a token boundary (or, without an encoder, on a character
+    boundary estimated at 4 characters per token), keeping the head of
+    the output, and a notice reporting the original token count is
+    appended. The notice itself is not counted against the budget.
+    Truncated text is never re-truncated, so truncation is idempotent
+    and never strips the notice off.
+    """
+    if max_tokens <= 0 or not text or is_truncated_output(text):
+        return text
+    total = count_tokens(text)
+    if total <= max_tokens:
+        return text
+    encoder = _get_encoder()
+    if encoder is None:
+        keep = max(0, (max_tokens - 1) * 4)
+        body = text[:keep]
+    else:
+        body = encoder.decode(encoder.encode(text)[:max_tokens])
+    return (
+        f"{body}\n{TRUNCATION_MARKER} by the harness: the original output "
+        f"was {total} tokens (limit: {max_tokens} tokens); the remainder "
+        "was dropped so the context is not flooded. Re-run with narrower "
+        "output (e.g. head, grep, or a smaller range) if you need the rest.]"
+    )
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """SIGKILL ``proc``'s whole process group, tolerating a raced exit."""
+    with contextlib.suppress(OSError, ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _collect_timeout_result(
+    proc: subprocess.Popen[str],
+    *,
+    timeout: float | None,
+) -> str:
+    """Kill the process group and build the timeout result from partial output.
+
+    Output written before the timeout is preserved; a process that
+    exited just before the deadline keeps its exit code. If the pipes
+    still block after the kill, output is captured with the pipes
+    closed instead of hanging forever.
+    """
+    _kill_process_group(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=10)
+    except (subprocess.SubprocessError, OSError):
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        stdout, stderr = "", ""
+        with contextlib.suppress(subprocess.SubprocessError, OSError):
+            proc.wait(timeout=10)
+    return _format_shell_result(stdout, stderr, proc.returncode, timeout=timeout)
+
+
+def _format_shell_result(
+    stdout: str,
+    stderr: str,
+    returncode: int | None,
+    *,
+    timeout: float | None = None,
+) -> str:
+    """Render stdout/stderr with the exit code (and timeout, if any)."""
+    if timeout is None:
+        head = f"exit code: {returncode}\n"
+    else:
+        head = f"TIMEOUT after {timeout:g}s (process group killed)\n"
+        if returncode is not None:
+            head += f"exit code: {returncode}\n"
+    return f"{head}STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+
+
+def run_shell(command: str, *, timeout: float | None = SHELL_TIMEOUT_SECONDS) -> str:
+    """Run a shell command and return its stdout and stderr.
+
+    The command runs in its own process group (``start_new_session``),
+    so on timeout the whole group is SIGKILLed and no child (e.g. a
+    backgrounded ``sleep``) is left dangling. Partial output written
+    before the timeout is still reported, together with a TIMEOUT
+    notice and the exit code. A ``timeout`` of ``None`` or ``0``
+    disables the timeout. The exit code is always included.
+    """
+    text = _require_string(command, name="command")
+    if timeout is not None and timeout <= 0:
+        timeout = None
+    try:
+        proc = subprocess.Popen(  # noqa: S602 -- run_shell is intentionally a shell
             text,
-            check=False,
-            capture_output=True,
-            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=_SHELL_TIMEOUT_SECONDS,
+            shell=True,
+            start_new_session=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ToolError(f"Failed to execute command: {exc}") from exc
-    return f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return _collect_timeout_result(proc, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _kill_process_group(proc)
+        raise ToolError(f"Failed to execute command: {exc}") from exc
+    return _format_shell_result(stdout, stderr, proc.returncode)
 
 
 def read_file(
@@ -451,7 +620,33 @@ def _required_alias(args: dict[str, Any], *names: str, tool: str) -> Any:  # noq
 
 def _run_shell_tool(args: dict[str, Any]) -> str:
     """Dispatch ``run_shell`` from a model-supplied argument dict."""
-    return run_shell(_required_alias(args, "command", tool="run_shell"))
+    timeout = _tool_timeout_seconds(args)
+    if timeout is None:
+        return run_shell(_required_alias(args, "command", tool="run_shell"))
+    return run_shell(
+        _required_alias(args, "command", tool="run_shell"),
+        timeout=timeout,
+    )
+
+
+def _tool_timeout_seconds(args: dict[str, Any]) -> float | None:
+    """Return the optional per-call ``timeout`` override, or ``None``.
+
+    Accepts positive ints/floats (and numeric strings) of seconds;
+    anything else is ignored, leaving the default timeout in place.
+    """
+    value = args.get("timeout")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+        return number if number > 0 else None
+    return None
 
 
 def _read_file_tool(args: dict[str, Any]) -> str:
@@ -556,7 +751,9 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
     Unknown tools and execution failures (missing/invalid arguments,
     I/O errors, timeouts, unexpected errors) are reported as strings
     instead of raising, so the agent loop can feed them back to the
-    model.
+    model. A result over :data:`MAX_TOOL_TOKENS` tokens is truncated
+    (with a notice) before it is returned, so one tool call cannot
+    flood the context.
     """
     handler = _HANDLERS.get(name)
     if handler is None:
@@ -567,8 +764,9 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
             f"got {type(args).__name__}."
         )
     try:
-        return handler(args)
+        result = handler(args)
     except ToolError as exc:
-        return f"Error executing {name}: {exc}"
+        result = f"Error executing {name}: {exc}"
     except Exception as exc:  # noqa: BLE001 -- failures must reach the model
-        return f"Error executing {name}: {exc}"
+        result = f"Error executing {name}: {exc}"
+    return truncate_tool_output(result)

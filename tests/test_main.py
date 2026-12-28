@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import time
 from contextlib import contextmanager
 from io import StringIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import httpx2 as httpx
 import pytest
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from openai.types import CompletionUsage
 from openai.types.chat import (
     ChatCompletion,
@@ -33,17 +34,24 @@ from coding_harness import main as main_module
 from coding_harness import tool as tool_module
 from coding_harness.main import (
     DEFAULT_BASE_URL,
+    DEFAULT_STEP_TIMEOUT,
+    RETRY_DELAYS,
+    StepTimeoutError,
     _accumulate_tool_call,
+    _consume_stream,
     _context_length_from_entry,
     _execute_tool_calls,
     _extract_usage,
+    _is_transient_error,
     _model_id,
+    _request_response,
     _ToolCall,
     execute_tool,
     parse_args,
     resolve_context_limit,
     resolve_model,
     run_agent,
+    run_with_timeout,
     tools,
 )
 from coding_harness.ui import make_console
@@ -348,11 +356,12 @@ def _patch_run_agent(
     monkeypatch: pytest.MonkeyPatch,
     calls: list[dict[str, Any]],
 ) -> None:
-    def fake_run_agent(
+    def fake_run_agent(  # noqa: PLR0913
         client: object,
         model: str,
         task: str,
         *,
+        step_timeout: float | None = None,
         console: object = None,
         context_limit: int | None = None,
     ) -> None:
@@ -361,6 +370,7 @@ def _patch_run_agent(
                 "client": client,
                 "model": model,
                 "task": task,
+                "step_timeout": step_timeout,
                 "console": console,
                 "context_limit": context_limit,
             },
@@ -395,6 +405,8 @@ def test_tools_advertises_all_tools() -> None:
     assert main_module.tools is tool_module.tools
     assert main_module.execute_tool is tool_module.execute_tool
     assert main_module.MAX_TOOL_LINES == 50
+    assert main_module.DEFAULT_STEP_TIMEOUT == 1800.0
+    assert main_module.RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
 
 
 def test_execute_tool_run_shell_stdout_and_stderr() -> None:
@@ -402,12 +414,12 @@ def test_execute_tool_run_shell_stdout_and_stderr() -> None:
         "run_shell",
         {"command": "printf 'out\\n'; printf 'err\\n' >&2"},
     )
-    assert result == "STDOUT:\nout\n\nSTDERR:\nerr\n"
+    assert result == "exit code: 0\nSTDOUT:\nout\n\nSTDERR:\nerr\n"
 
 
 def test_execute_tool_run_shell_echo() -> None:
     assert execute_tool("run_shell", {"command": "echo hello"}) == (
-        "STDOUT:\nhello\n\nSTDERR:\n"
+        "exit code: 0\nSTDOUT:\nhello\n\nSTDERR:\n"
     )
 
 
@@ -427,30 +439,14 @@ def test_execute_tool_non_string_command_is_reported() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        subprocess.TimeoutExpired(cmd="sleep", timeout=240),
-        OSError("no such binary"),
-    ],
-)
-def test_execute_tool_reports_subprocess_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    exc: BaseException,
-) -> None:
-    seen: dict[str, Any] = {}
+def test_execute_tool_reports_spawn_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_popen(*_args: object, **_kwargs: object) -> object:
+        raise OSError("no such binary")
 
-    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.update(kwargs)
-        raise exc
-
-    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
     assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
         "Error executing run_shell: ",
     )
-    assert seen["shell"] is True
-    assert seen["check"] is False
-    assert seen["timeout"] == 240
 
 
 # --- parse_args ------------------------------------------------------------
@@ -460,6 +456,19 @@ def test_parse_args_defaults() -> None:
     args = parse_args([])
     assert args.base_url == DEFAULT_BASE_URL
     assert args.model is None
+    assert args.step_timeout == DEFAULT_STEP_TIMEOUT == 1800.0
+
+
+def test_parse_args_step_timeout() -> None:
+    assert parse_args(["--step-timeout", "42"]).step_timeout == 42.0
+    assert parse_args(["--step_timeout", "7.5"]).step_timeout == 7.5
+    assert parse_args(["--step-timeout", "0"]).step_timeout == 0.0
+
+
+def test_parse_args_step_timeout_non_numeric_exits_two() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["--step-timeout", "soon"])
+    assert excinfo.value.code == 2
 
 
 def test_parse_args_explicit() -> None:
@@ -895,44 +904,26 @@ def test_run_agent_reports_unknown_tool_from_real_execute_tool() -> None:
     }
 
 
-def test_run_agent_stops_after_max_steps(
+def test_run_agent_has_no_step_cap(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _patch_execute_tool(monkeypatch)
+    """There is no MAX_STEPS: the loop runs until the model stops."""
+    calls = _patch_execute_tool(monkeypatch)
     client = FakeChatClient(
         [
-            [
-                _chunk(
-                    tool_calls=[
-                        _delta_tool_call(
-                            0,
-                            call_id="1",
-                            name="run_shell",
-                            arguments='{"command": "x"}',
-                        ),
-                    ],
-                ),
-            ],
-            [
-                _chunk(
-                    tool_calls=[
-                        _delta_tool_call(
-                            0,
-                            call_id="2",
-                            name="run_shell",
-                            arguments='{"command": "y"}',
-                        ),
-                    ],
-                ),
-            ],
+            _shell_stream("1", "x"),
+            _shell_stream("2", "y"),
+            _shell_stream("3", "z"),
+            [_chunk(content="All done.")],
         ],
     )
-    run_agent(client, "test-model", "task", max_steps=2)
-    assert len(client.completions.calls) == 2
+    run_agent(client, "test-model", "task")
+    assert len(calls) == 3
+    assert len(client.completions.calls) == 4
     out = capsys.readouterr().out
-    assert "Reached maximum steps." in out
-    assert "All done." not in out
+    assert "All done." in out
+    assert "maximum steps" not in out.lower()
 
 
 def test_run_agent_empty_stream_is_an_empty_response(
@@ -972,6 +963,145 @@ def test_run_agent_invalid_json_tool_arguments_feed_back_error(
     assert tool_message["content"].startswith(
         "Error executing run_shell: invalid tool-call arguments",
     )
+    assert "{not json" in tool_message["content"]
+    assert "JSON" in tool_message["content"]
+
+
+def test_run_agent_non_dict_json_tool_arguments_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _patch_execute_tool(monkeypatch)
+    client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    tool_calls=[
+                        _delta_tool_call(
+                            0,
+                            call_id="arr-1",
+                            name="run_shell",
+                            arguments='["not", "an", "object"]',
+                        ),
+                    ],
+                ),
+            ],
+            [_chunk(content="done")],
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    assert calls == []
+    assert client.completions.calls[1]["messages"][-1]["content"].startswith(
+        "Error executing run_shell: invalid tool-call arguments",
+    )
+
+
+# --- run_with_timeout / step timeout ------------------------------------------
+
+
+def test_run_with_timeout_returns_result_and_kwargs() -> None:
+    def add(a: int, b: int, *, scale: int = 1) -> int:
+        return (a + b) * scale
+
+    assert run_with_timeout(add, (2, 3), {"scale": 4}, timeout=5) == 20
+    assert run_with_timeout(add, (2, 3), timeout=0) == 5
+    assert run_with_timeout(add, (2, 3), timeout=None) == 5
+
+
+def test_run_with_timeout_propagates_exceptions() -> None:
+    def boom() -> None:
+        raise ValueError("nope")
+
+    with pytest.raises(ValueError, match="nope"):
+        run_with_timeout(boom, timeout=5)
+
+
+def test_run_with_timeout_raises_step_timeout_error() -> None:
+    def slow() -> str:
+        time.sleep(5)
+        return "too late"
+
+    with pytest.raises(StepTimeoutError, match="step timeout"):
+        run_with_timeout(slow, timeout=0.2)
+
+
+def test_execute_tool_calls_step_timeout_is_fed_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def slow_execute_tool(_name: str, _args: dict[str, Any]) -> str:
+        time.sleep(5)
+        return "too late"
+
+    monkeypatch.setattr(main_module, "execute_tool", slow_execute_tool)
+    messages: list[ChatCompletionMessageParam] = []
+    _execute_tool_calls(
+        make_console(file=StringIO(), width=80),
+        1,
+        [
+            _ToolCall(
+                id="1",
+                type="function",
+                name="run_shell",
+                arguments='{"command": "sleep 999"}',
+            ),
+        ],
+        messages,
+        step_timeout=0.2,
+    )
+    assert str(messages[-1]["content"]).startswith(
+        "Error executing run_shell: step exceeded the 0.2s step timeout",
+    )
+
+
+def test_run_agent_step_timeout_stops_the_run(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class SlowClient:
+        @property
+        def chat(self) -> Any:  # noqa: ANN401
+            def create(**_kwargs: Any) -> Any:  # noqa: ANN401
+                time.sleep(5)
+                return iter([_chunk(content="too late")])
+
+            return SimpleNamespace(completions=SimpleNamespace(create=create))
+
+    run_agent(SlowClient(), "test-model", "task", step_timeout=0.2)
+    out = capsys.readouterr().out
+    assert "[Stopped]" in out
+    assert "step timeout" in out
+
+
+def test_run_agent_stalled_stream_times_out(capsys: pytest.CaptureFixture[str]) -> None:
+    class StallingStream:
+        def __iter__(self) -> Any:  # noqa: ANN401
+            yield _chunk(content="first")
+            time.sleep(5)
+            yield _chunk(content="second")
+
+    class StallingClient:
+        @property
+        def chat(self) -> Any:  # noqa: ANN401
+            return SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **_kwargs: StallingStream()),
+            )
+
+    run_agent(StallingClient(), "test-model", "task", step_timeout=0.2)
+    out = capsys.readouterr().out
+    assert "[Stopped]" in out
+    assert "step timeout" in out
+
+
+def test_consume_stream_deadline_raises() -> None:
+    def stream() -> Any:  # noqa: ANN401
+        yield _chunk(content="first")
+        time.sleep(0.2)
+        yield _chunk(content="second")
+
+    with pytest.raises(StepTimeoutError):
+        _consume_stream(
+            make_console(file=StringIO(), width=80),
+            stream(),
+            deadline=time.monotonic() + 0.05,
+        )
 
 
 def test_run_agent_shows_intermediate_content_and_reasoning() -> None:
@@ -1127,6 +1257,220 @@ def test_run_agent_spinner_counts_while_first_chunk_is_waited_for() -> None:
 
 
 # --- run_agent (non-streaming fallback) ------------------------------------
+
+
+# --- _request_response retries -------------------------------------------------
+
+
+def _api_error(status: int) -> Exception:
+    request = httpx.Request("POST", "http://proxy.test/v1/chat/completions")
+    return APIStatusError(
+        f"status {status}",
+        response=httpx.Response(status, request=request),
+        body=None,
+    )
+
+
+def _conn_error() -> Exception:
+    return APIConnectionError(
+        request=httpx.Request("POST", "http://proxy.test/v1/chat/completions"),
+    )
+
+
+class _FlakyCompletions:
+    """Raises the queued errors (in order), then returns ``response``."""
+
+    def __init__(self, errors: list[Exception], response: object) -> None:
+        self._errors = list(errors)
+        self._response = response
+        self.calls: list[dict[str, Any]] = []
+
+    def create(
+        self,
+        *,
+        model: str,  # noqa: ARG002 -- fake mirrors the SDK signature
+        messages: Iterable[ChatCompletionMessageParam],  # noqa: ARG002
+        tools: Iterable[ChatCompletionToolUnionParam],  # noqa: ARG002
+        stream: bool = False,
+        stream_options: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> Any:  # noqa: ANN401
+        self.calls.append({"stream": stream})
+        if self._errors:
+            raise self._errors.pop(0)
+        return self._response
+
+
+class _FlakyClient:
+    def __init__(self, completions: _FlakyCompletions) -> None:
+        self._completions = completions
+
+    @property
+    def chat(self) -> Any:  # noqa: ANN401
+        return SimpleNamespace(completions=self._completions)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (_conn_error(), True),
+        (APITimeoutError(request=httpx.Request("POST", "http://x")), True),
+        (_api_error(429), True),
+        (_api_error(500), True),
+        (_api_error(503), True),
+        (_api_error(400), False),
+        (_api_error(404), False),
+        (ValueError("not an API error"), False),
+    ],
+)
+def test_is_transient_error(exc: Exception, expected: bool) -> None:  # noqa: FBT001
+    assert _is_transient_error(exc) is expected
+
+
+def test_is_transient_error_status_without_code() -> None:
+    exc = _api_error(200)
+    assert isinstance(exc, APIStatusError)
+    exc.status_code = cast("Any", None)  # simulate an unknown status code
+    assert _is_transient_error(exc) is True
+
+
+def test_request_response_retries_transient_errors_with_backoff() -> None:
+    completions = _FlakyCompletions(
+        [_conn_error(), _api_error(503), _api_error(429)],
+        iter([_chunk(content="ok")]),
+    )
+    sleeps: list[float] = []
+    result = _request_response(
+        _FlakyClient(completions),
+        "m",
+        [{"role": "user", "content": "hi"}],
+        sleep=sleeps.append,
+    )
+    assert sleeps == [5.0, 15.0, 60.0]
+    assert [c["stream"] for c in completions.calls] == [True, True, True, True]
+    assert next(iter(result)).choices[0].delta.content == "ok"
+
+
+def test_request_response_gives_up_after_retry_delays() -> None:
+    completions = _FlakyCompletions(
+        [_conn_error(), _conn_error(), _conn_error()],
+        iter([]),
+    )
+    sleeps: list[float] = []
+    with pytest.raises(APIConnectionError):
+        _request_response(
+            _FlakyClient(completions),
+            "m",
+            [],
+            sleep=sleeps.append,
+            retry_delays=(1.0, 2.0),
+        )
+    assert sleeps == [1.0, 2.0]
+    assert len(completions.calls) == 3
+
+
+def test_request_response_fallback_permanent_error_raises() -> None:
+    completions = _FlakyCompletions(
+        [TypeError("no stream"), _api_error(400)],
+        iter([]),
+    )
+    with pytest.raises(APIStatusError):
+        _request_response(_FlakyClient(completions), "m", [], sleep=lambda _s: None)
+    assert [c["stream"] for c in completions.calls] == [True, False]
+
+
+def test_request_response_fallback_non_api_error_raises() -> None:
+    completions = _FlakyCompletions(
+        [TypeError("no stream"), ValueError("fallback also broke")],
+        iter([]),
+    )
+    with pytest.raises(ValueError, match="fallback also broke"):
+        _request_response(_FlakyClient(completions), "m", [], sleep=lambda _s: None)
+
+
+def test_request_response_permanent_error_raises_immediately() -> None:
+    completions = _FlakyCompletions([_api_error(400)], iter([]))
+    sleeps: list[float] = []
+    with pytest.raises(APIStatusError):
+        _request_response(
+            _FlakyClient(completions),
+            "m",
+            [],
+            sleep=sleeps.append,
+        )
+    assert sleeps == []
+    assert len(completions.calls) == 1
+
+
+def test_request_response_non_api_error_without_delays_raises() -> None:
+    """A streaming rejection with no retries left goes straight to fallback."""
+    completions = _FlakyCompletions([TypeError("no stream")], _completion(content="ok"))
+    result = _request_response(
+        _FlakyClient(completions),
+        "m",
+        [],
+        sleep=lambda _s: None,
+        retry_delays=(),
+    )
+    assert result.choices[0].message.content == "ok"
+
+
+def test_request_response_transient_error_exhausts_and_raises_last() -> None:
+    completions = _FlakyCompletions([_conn_error()], iter([]))
+    with pytest.raises(APIConnectionError):
+        _request_response(
+            _FlakyClient(completions),
+            "m",
+            [],
+            sleep=lambda _s: None,
+            retry_delays=(),
+        )
+    assert len(completions.calls) == 1
+
+
+def test_request_response_non_api_error_falls_back_to_non_streaming() -> None:
+    completions = _FlakyCompletions(
+        [TypeError("unexpected keyword argument 'stream'")],
+        _completion(content="fallback ok"),
+    )
+    result = _request_response(
+        _FlakyClient(completions),
+        "m",
+        [],
+        sleep=lambda _seconds: None,
+    )
+    assert [c["stream"] for c in completions.calls] == [True, False]
+    assert result.choices[0].message.content == "fallback ok"
+
+
+def test_request_response_fallback_transient_error_is_retried() -> None:
+    completions = _FlakyCompletions(
+        [TypeError("no stream"), _conn_error()],
+        _completion(content="ok after retry"),
+    )
+    sleeps: list[float] = []
+    result = _request_response(
+        _FlakyClient(completions),
+        "m",
+        [],
+        sleep=sleeps.append,
+    )
+    assert sleeps == [5.0]
+    assert [c["stream"] for c in completions.calls] == [True, False, True]
+    assert result.choices[0].message.content == "ok after retry"
+
+
+def test_request_response_retries_report_to_console() -> None:
+    stream = StringIO()
+    completions = _FlakyCompletions([_conn_error()], iter([_chunk(content="ok")]))
+    _request_response(
+        _FlakyClient(completions),
+        "m",
+        [],
+        console=make_console(file=stream, width=80),
+        sleep=lambda _seconds: None,
+    )
+    assert "retrying in 5s" in stream.getvalue()
+    assert RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
 
 
 def test_run_agent_fallback_when_streaming_rejected(
@@ -1440,6 +1784,8 @@ def test_main_uses_first_proxy_model(
     assert f"Current directory: {tmp_path}" in prompt
     assert "Read AGENTS.md if it exists." in prompt
     assert "Implement TASK.md if it exists." in prompt
+    assert "run_shell commands time out after 240s" in prompt
+    assert agent_calls[0]["step_timeout"] == DEFAULT_STEP_TIMEOUT
     assert (
         "You can use the following tools: "
         "run_shell, read_file, write_file, edit_file" in prompt
@@ -1473,7 +1819,14 @@ def test_main_uses_explicit_model_and_base_url(
 
     assert (
         main_module.main(
-            ["--base-url", "http://example.test/v1", "--model", "explicit"],
+            [
+                "--base-url",
+                "http://example.test/v1",
+                "--model",
+                "explicit",
+                "--step-timeout",
+                "60",
+            ],
         )
         == 0
     )
@@ -1483,6 +1836,7 @@ def test_main_uses_explicit_model_and_base_url(
     assert client.models.list_calls == 1
     assert agent_calls[0]["model"] == "explicit"
     assert agent_calls[0]["context_limit"] == 8192
+    assert agent_calls[0]["step_timeout"] == 60.0
 
 
 def test_main_context_limit_failure_is_not_fatal(

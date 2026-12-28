@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -11,13 +13,18 @@ import pytest
 from coding_harness import tool as tool_module
 from coding_harness.tool import (
     MAX_READ_LINES,
+    MAX_TOOL_TOKENS,
+    SHELL_TIMEOUT_SECONDS,
     ToolError,
+    count_tokens,
     edit_file,
     execute_tool,
+    is_truncated_output,
     read_file,
     run_shell,
     tool_names,
     tools,
+    truncate_tool_output,
     write_file,
 )
 
@@ -78,7 +85,13 @@ def test_edit_file_schema() -> None:
 
 def test_run_shell_stdout_and_stderr() -> None:
     assert run_shell("printf 'out\\n'; printf 'err\\n' >&2") == (
-        "STDOUT:\nout\n\nSTDERR:\nerr\n"
+        "exit code: 0\nSTDOUT:\nout\n\nSTDERR:\nerr\n"
+    )
+
+
+def test_run_shell_includes_nonzero_exit_code() -> None:
+    assert run_shell("printf 'err\\n' >&2; exit 3") == (
+        "exit code: 3\nSTDOUT:\n\nSTDERR:\nerr\n"
     )
 
 
@@ -88,26 +101,201 @@ def test_run_shell_rejects_bad_command(command: object) -> None:
         run_shell(cast("str", command))
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [subprocess.TimeoutExpired(cmd="sleep", timeout=240), OSError("boom")],
-)
-def test_run_shell_reports_subprocess_errors(
+@pytest.mark.parametrize("exc", [OSError("boom"), subprocess.SubprocessError("boom")])
+def test_run_shell_reports_spawn_errors(
     monkeypatch: pytest.MonkeyPatch,
     exc: BaseException,
 ) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+    def fake_popen(*_args: object, **kwargs: object) -> object:
         seen.update(kwargs)
         raise exc
 
-    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
     with pytest.raises(ToolError, match="Failed to execute command"):
         run_shell("sleep 999")
     assert seen["shell"] is True
-    assert seen["check"] is False
-    assert seen["timeout"] == 240
+    assert seen["start_new_session"] is True
+    assert seen["text"] is True
+    assert seen["stdout"] is tool_module.subprocess.PIPE
+    assert seen["stderr"] is tool_module.subprocess.PIPE
+
+
+def test_run_shell_timeout_kills_process_group_and_keeps_partial_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[tuple[int, int]] = []
+
+    class FakeProc:
+        pid = 4242
+        returncode: int | None = -9
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if timeout == 240:
+                raise subprocess.TimeoutExpired("sleep", 240)
+            return "partial out\n", "partial err\n"
+
+        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+            return -9
+
+    def fake_popen(*_args: object, **_kwargs: object) -> FakeProc:
+        return FakeProc()
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+
+    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(tool_module.os, "killpg", fake_killpg)
+    result = run_shell("sleep 999")
+    assert killed == [(4242, tool_module.signal.SIGKILL)]
+    assert "TIMEOUT after 240s" in result
+    assert "partial out" in result
+    assert "partial err" in result
+    assert "exit code: -9" in result
+
+
+def test_run_shell_timeout_is_bounded_and_reports_partial_output() -> None:
+    start = time.monotonic()
+    result = run_shell("echo before; sleep 30", timeout=1)
+    assert time.monotonic() - start < 5
+    assert "TIMEOUT after 1s" in result
+    assert "before" in result
+
+
+def test_run_shell_timeout_kills_background_children(tmp_path: Path) -> None:
+    marker = tmp_path / "dangled"
+    result = run_shell(
+        f"(sleep 3; echo DANGLED > {marker}) & echo started; sleep 30",
+        timeout=1,
+    )
+    assert "TIMEOUT" in result
+    assert "started" in result
+    time.sleep(4)
+    assert not marker.exists()
+
+
+def test_run_shell_zero_timeout_disables_deadline() -> None:
+    assert run_shell("echo ok", timeout=0) == "exit code: 0\nSTDOUT:\nok\n\nSTDERR:\n"
+
+
+def test_run_shell_timeout_closes_blocked_pipes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[str] = []
+
+    class _Stream:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def close(self) -> None:
+            closed.append(self._name)
+
+    class _BlockedProc:
+        pid = 5150
+        returncode: int | None = -9
+        stdout = _Stream("stdout")
+        stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise subprocess.TimeoutExpired("sleep", timeout or 0)
+
+        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+            return -9
+
+    monkeypatch.setattr(
+        tool_module.subprocess, "Popen", lambda *_a, **_k: _BlockedProc()
+    )
+    monkeypatch.setattr(tool_module.os, "killpg", lambda _pgid, _sig: None)
+    result = run_shell("sleep 999", timeout=1)
+    assert closed == ["stdout"]
+    assert "TIMEOUT after 1s" in result
+    assert "STDOUT:\n" in result
+
+
+def test_run_shell_timeout_without_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _UnknownProc:
+        pid = 5151
+        returncode: int | None = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if timeout == 1:
+                raise subprocess.TimeoutExpired("sleep", 1)
+            return "", ""
+
+        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+            return 0
+
+    monkeypatch.setattr(
+        tool_module.subprocess, "Popen", lambda *_a, **_k: _UnknownProc()
+    )
+    monkeypatch.setattr(tool_module.os, "killpg", lambda _pgid, _sig: None)
+    result = run_shell("sleep 999", timeout=1)
+    assert "TIMEOUT after 1s" in result
+    assert "exit code:" not in result
+
+
+def test_run_shell_communicate_error_kills_group_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[tuple[int, int]] = []
+
+    class _BrokenProc:
+        pid = 5152
+        returncode: int | None = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:  # noqa: ARG002
+            raise OSError("pipe broke")
+
+    monkeypatch.setattr(
+        tool_module.subprocess, "Popen", lambda *_a, **_k: _BrokenProc()
+    )
+    monkeypatch.setattr(
+        tool_module.os,
+        "killpg",
+        lambda pgid, sig: killed.append((pgid, sig)),
+    )
+    with pytest.raises(ToolError, match="Failed to execute command"):
+        run_shell("sleep 999")
+    assert killed == [(5152, tool_module.signal.SIGKILL)]
+
+
+def test_kill_process_group_tolerates_raced_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def gone(_pgid: int, _sig: int) -> None:
+        raise ProcessLookupError("already gone")
+
+    monkeypatch.setattr(tool_module.os, "killpg", gone)
+    proc = cast("Any", SimpleNamespace(pid=9999))
+    tool_module._kill_process_group(proc)  # noqa: SLF001 -- must not raise
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({}, None),
+        ({"timeout": True}, None),
+        ({"timeout": 0}, None),
+        ({"timeout": -5}, None),
+        ({"timeout": 30}, 30.0),
+        ({"timeout": 2.5}, 2.5),
+        ({"timeout": "10"}, 10.0),
+        ({"timeout": "0"}, None),
+        ({"timeout": "-1"}, None),
+        ({"timeout": "soon"}, None),
+        ({"timeout": None}, None),
+        ({"timeout": [1]}, None),
+    ],
+)
+def test_tool_timeout_seconds(args: dict[str, Any], expected: float | None) -> None:
+    assert tool_module._tool_timeout_seconds(args) == expected  # noqa: SLF001
 
 
 # --- read_file -------------------------------------------------------------
@@ -456,7 +644,7 @@ def test_execute_tool_non_dict_args() -> None:
 
 def test_execute_tool_run_shell() -> None:
     assert execute_tool("run_shell", {"command": "echo hello"}) == (
-        "STDOUT:\nhello\n\nSTDERR:\n"
+        "exit code: 0\nSTDOUT:\nhello\n\nSTDERR:\n"
     )
     assert execute_tool("run_shell", {}).startswith("Error executing run_shell: ")
     assert execute_tool("run_shell", {"command": 42}).startswith(
@@ -467,27 +655,25 @@ def test_execute_tool_run_shell() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [subprocess.TimeoutExpired(cmd="sleep", timeout=240), OSError("boom")],
-)
+def test_execute_tool_run_shell_timeout_override() -> None:
+    result = execute_tool(
+        "run_shell",
+        {"command": "echo before; sleep 30", "timeout": 1},
+    )
+    assert "TIMEOUT after 1s" in result
+    assert "before" in result
+
+
 def test_execute_tool_reports_subprocess_errors(
     monkeypatch: pytest.MonkeyPatch,
-    exc: BaseException,
 ) -> None:
-    seen: dict[str, Any] = {}
+    def fake_popen(*_args: object, **_kwargs: object) -> object:
+        raise OSError("boom")
 
-    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.update(kwargs)
-        raise exc
-
-    monkeypatch.setattr(tool_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
     assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
         "Error executing run_shell: ",
     )
-    assert seen["shell"] is True
-    assert seen["check"] is False
-    assert seen["timeout"] == 240
 
 
 def test_execute_tool_reports_unexpected_errors(
@@ -618,6 +804,80 @@ def test_execute_tool_edit_file(tmp_path: Path) -> None:
         "edit_file",
         {"old_text": "same", "new_text": "x"},
     ).startswith("Error executing edit_file: Missing required argument")
+
+
+# --- token cap --------------------------------------------------------------
+
+
+def test_shell_timeout_constant() -> None:
+    assert SHELL_TIMEOUT_SECONDS == 240
+    assert MAX_TOOL_TOKENS == 16384
+
+
+def test_count_tokens() -> None:
+    assert count_tokens("") == 0
+    assert count_tokens("hello world") > 0
+    assert count_tokens("word " * 100) >= 100
+
+
+def test_get_encoder_failure_degrades_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tool_module, "_ENCODER_CACHE", tool_module._ENCODER_UNSET)  # noqa: SLF001
+
+    def _boom(_name: str) -> object:
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(tool_module.tiktoken, "get_encoding", _boom)
+    assert tool_module._get_encoder() is None  # noqa: SLF001
+    # The failure is cached: a second call must not re-fetch.
+    assert tool_module._get_encoder() is None  # noqa: SLF001
+    assert count_tokens("hello world") == 2  # len("hello world") // 4
+
+
+def test_count_tokens_falls_back_without_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool_module, "_get_encoder", lambda: None)
+    assert count_tokens("") == 0
+    assert count_tokens("abcd") == 1
+    assert count_tokens("abc") == 1
+
+
+def test_truncate_tool_output_within_budget_is_unchanged() -> None:
+    assert truncate_tool_output("hello") == "hello"
+    assert truncate_tool_output("hello", max_tokens=0) == "hello"
+    assert truncate_tool_output("", max_tokens=10) == ""
+
+
+def test_truncate_tool_output_over_budget_keeps_head_and_notice() -> None:
+    text = "word " * 1000
+    truncated = truncate_tool_output(text, max_tokens=10)
+    assert truncated.startswith("word word")
+    assert "[output truncated" in truncated
+    assert "tokens (limit: 10 tokens)" in truncated
+    assert is_truncated_output(truncated)
+    assert not is_truncated_output(text)
+
+
+def test_truncate_tool_output_is_idempotent() -> None:
+    truncated = truncate_tool_output("word " * 1000, max_tokens=10)
+    assert truncate_tool_output(truncated, max_tokens=10) == truncated
+
+
+def test_truncate_tool_output_fallback_without_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool_module, "_get_encoder", lambda: None)
+    truncated = truncate_tool_output("abcdefghij" * 100, max_tokens=10)
+    assert "[output truncated" in truncated
+    assert truncated.startswith("abcdefghij")
+
+
+def test_execute_tool_truncates_huge_output(tmp_path: Path) -> None:
+    path = tmp_path / "big.txt"
+    path.write_text("word " * (MAX_TOOL_TOKENS + 5000), encoding="utf-8")
+    result = execute_tool("read_file", {"path": str(path)})
+    assert is_truncated_output(result)
+    assert "[output truncated" in result
 
 
 def test_execute_tool_write_then_read_round_trip(tmp_path: Path) -> None:

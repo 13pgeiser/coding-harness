@@ -36,6 +36,7 @@ from coding_harness.ui import (
     tool_panel,
     visible_reasoning_lines,
     warn_if_not_in_docker,
+    warning_panel,
 )
 
 if TYPE_CHECKING:
@@ -355,6 +356,39 @@ def test_guard_panel_is_red() -> None:
 def test_guard_panel_custom_title() -> None:
     panel = guard_panel("boom", title="Loop detected: oscillation")
     assert panel.title == "Loop detected: oscillation"
+
+
+def test_warning_panel_is_yellow() -> None:
+    panel = warning_panel("truncated")
+    assert panel.border_style == "yellow"
+    assert isinstance(panel.renderable, Text)
+    assert panel.renderable.style == "bold yellow"
+    assert panel.title == "Tool output truncated"
+    assert warning_panel("x", title="Custom").title == "Custom"
+
+
+def test_render_tool_result_warns_on_truncated_output() -> None:
+    console, stream = _console(force_terminal=True, width=80)
+    render_tool_result(
+        console,
+        "run_shell",
+        {"command": "yes"},
+        "exit code: 0\nSTDOUT:\nx\n[output truncated by the harness: ...]",
+    )
+    output = stream.getvalue()
+    assert "Tool output truncated" in output
+    assert "run_shell output exceeded the token limit" in output
+
+
+def test_render_tool_result_no_warning_for_normal_output() -> None:
+    console, stream = _console(width=80)
+    render_tool_result(
+        console,
+        "run_shell",
+        {"command": "echo hi"},
+        "exit code: 0\nSTDOUT:\nhi\n\nSTDERR:\n",
+    )
+    assert "Tool output truncated" not in stream.getvalue()
 
 
 @pytest.mark.parametrize(

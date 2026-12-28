@@ -5,14 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    OpenAI,
+    OpenAIError,
+)
 
 from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
-from .tool import execute_tool, tool_names, tools
+from .tool import SHELL_TIMEOUT_SECONDS, execute_tool, tool_names, tools
 from .ui import (
     MAX_TOOL_LINES,
     ReasoningDisplay,
@@ -27,7 +34,7 @@ from .ui import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from openai.types.chat import (
         ChatCompletionAssistantMessageParam,
@@ -38,22 +45,35 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_BASE_URL",
-    "MAX_STEPS",
+    "DEFAULT_STEP_TIMEOUT",
     "MAX_TOOL_LINES",
+    "RETRY_DELAYS",
     "LoopDetection",
     "LoopGuard",
+    "StepTimeoutError",
     "execute_tool",
     "main",
     "parse_args",
     "resolve_context_limit",
     "resolve_model",
     "run_agent",
+    "run_with_timeout",
     "tool_names",
     "tools",
 ]
 
 DEFAULT_BASE_URL = "http://localhost:9931/v1"
-MAX_STEPS = 1000
+#: Default cap (seconds) on one agent step: the model request (plus
+#: stream consumption) or the tool execution. A step exceeding it is
+#: abandoned and reported instead of hanging the run forever.
+DEFAULT_STEP_TIMEOUT = 1800.0
+#: Back-off delays (seconds) between retries of a transient model
+#: request failure: the first retry waits 5s, then 15s, 60s, 240s.
+RETRY_DELAYS = (5.0, 15.0, 60.0, 240.0)
+
+
+class StepTimeoutError(TimeoutError):
+    """A step exceeded the step timeout and was cancelled."""
 
 
 class _Completions(Protocol):
@@ -243,12 +263,65 @@ def _guard_block_result(
     )
 
 
-def _execute_tool_calls(
+def run_with_timeout(
+    func: Callable[..., Any],
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+    *,
+    timeout: float | None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:  # noqa: ANN401
+    """Run ``func`` on a daemon thread, raising :class:`StepTimeoutError`.
+
+    The call is abandoned if it does not finish within ``timeout``
+    seconds.
+
+    A Python thread cannot be killed, so on timeout the caller stops
+    waiting and the abandoned thread runs to completion in the
+    background (it is a daemon, so it never blocks exit). This bounds
+    the *wait* for a step; it does not interrupt the underlying work —
+    for ``run_shell`` the process-group SIGKILL does that instead.
+    A ``timeout`` of ``None`` or ``0`` disables the deadline.
+    ``sleep`` is injectable for tests. Results and exceptions are
+    propagated unchanged.
+    """
+    if not timeout or timeout <= 0:
+        return func(*args, **(kwargs or {}))
+    outcome: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            outcome["result"] = func(*args, **(kwargs or {}))
+        except BaseException as exc:  # noqa: BLE001 -- re-raised by the caller
+            errors.append(exc)
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + timeout
+    while worker.is_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(0.05, remaining))
+    if worker.is_alive():
+        raise StepTimeoutError(
+            f"step exceeded the {timeout:g}s step timeout and was cancelled",
+        )
+    if errors:
+        raise errors[0]
+    return outcome.get("result")
+
+
+def _execute_tool_calls(  # noqa: PLR0913
     console: Console,
     step: int,
     tool_calls: list[_ToolCall],
     messages: list[ChatCompletionMessageParam],
     guard: LoopGuard | None = None,
+    *,
+    step_timeout: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Execute function tool calls, rendering each call and result.
 
@@ -260,6 +333,10 @@ def _execute_tool_calls(
     or oscillation detection is likewise shown and fed back as a
     system message, with repetitive tool results pruned from the
     history so the loop cannot keep polluting the context.
+
+    With ``step_timeout``, each execution is bounded: a tool that
+    overruns is reported as a step timeout (and fed back to the model)
+    instead of hanging the run.
     """
     for call in tool_calls:
         if call.type != "function":
@@ -268,7 +345,13 @@ def _execute_tool_calls(
         try:
             func_args = json.loads(call.arguments)
         except (TypeError, ValueError):
-            result = f"Error executing {func_name}: invalid tool-call arguments"
+            func_args = None
+        if not isinstance(func_args, dict):
+            result = (
+                f"Error executing {func_name}: invalid tool-call arguments: "
+                f"{call.arguments!r} is not a JSON object. Send the "
+                "arguments as a JSON object."
+            )
             render_tool_result(console, func_name, {}, result)
             messages.append(
                 cast(
@@ -288,8 +371,16 @@ def _execute_tool_calls(
                 continue
             guard.note_mutation(func_name, func_args)
         render_tool_call(console, func_name, func_args, step=step)
-        with elapsed_spinner(console, f"Running {func_name}…"):
-            result = execute_tool(func_name, func_args)
+        try:
+            with elapsed_spinner(console, f"Running {func_name}…"):
+                result = run_with_timeout(
+                    execute_tool,
+                    (func_name, func_args),
+                    timeout=step_timeout,
+                    sleep=sleep,
+                )
+        except StepTimeoutError as exc:
+            result = f"Error executing {func_name}: {exc}"
         render_tool_result(console, func_name, func_args, result)
         messages.append(
             cast(
@@ -308,23 +399,34 @@ def _execute_tool_calls(
                 prune_messages(cast("list[dict[str, Any]]", messages), keep=1)
 
 
-def _request_response(
+def _is_transient_error(exc: Exception) -> bool:
+    """Return ``True`` for request failures worth retrying.
+
+    Connection errors/timeouts and server-side (5xx) or rate-limit
+    (429) status errors are transient; client errors (4xx other than
+    429) and non-API exceptions are not. A non-429 ``APIStatusError``
+    is distinguished from 429/5xx by its status code; an
+    ``APIStatusError`` without a usable code is treated as transient.
+    """
+    if isinstance(exc, APIConnectionError):
+        return True
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            return True
+        return status == 429 or (isinstance(status, int) and status >= 500)  # noqa: PLR2004
+    return False
+
+
+def _request_once(
     client: _ChatClient,
     model: str,
     messages: list[ChatCompletionMessageParam],
+    *,
+    streaming: bool,
 ) -> Any:  # noqa: ANN401
-    """Request one response, preferring a stream with usage.
-
-    Falls back to a non-streaming request when the proxy rejects
-    streaming; a proxy that returns a single completion for a
-    streaming request is handled by the caller.
-
-    The caller owns the elapsed spinner: a streaming ``create`` only
-    returns once the response headers arrive, so the wait must be
-    timed until the returned stream has been consumed, not just
-    until ``create`` returns.
-    """
-    try:
+    """Issue one request, streaming or not."""
+    if streaming:
         return client.chat.completions.create(
             model=model,
             messages=messages,
@@ -332,13 +434,80 @@ def _request_response(
             stream=True,
             stream_options={"include_usage": True},
         )
-    except Exception:  # noqa: BLE001 -- fall back to a non-streaming request
-        return client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=tools,
-            stream=False,
-        )
+    return client.chat.completions.create(
+        model=model,
+        messages=messages,
+        tools=tools,
+        stream=False,
+    )
+
+
+def _request_response(  # noqa: PLR0913
+    client: _ChatClient,
+    model: str,
+    messages: list[ChatCompletionMessageParam],
+    *,
+    console: Console | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    retry_delays: tuple[float, ...] = RETRY_DELAYS,
+) -> Any:  # noqa: ANN401
+    """Request one response, preferring a stream with usage.
+
+    Falls back to a non-streaming request when the proxy rejects
+    streaming; a proxy that returns a single completion for a
+    streaming request is handled by the caller.
+
+    Transient failures (connection errors, timeouts, 429/5xx status
+    errors) are retried with ``retry_delays`` back-off between
+    attempts (5s, 15s, 60s, 240s by default), re-trying the streaming
+    request first and only falling back to non-streaming when the
+    proxy rejects streaming outright (a non-API exception). The last
+    error is re-raised once the delays are exhausted. The caller owns
+    the elapsed spinner: a streaming ``create`` only returns once the
+    response headers arrive, so the wait must be timed until the
+    returned stream has been consumed, not just until ``create``
+    returns.
+    """
+    last_error: Exception | None = None
+    attempt = 0
+    while True:
+        try:
+            return _request_once(client, model, messages, streaming=True)
+        except Exception as exc:  # noqa: PERF203 -- classify before retrying
+            if isinstance(exc, OpenAIError):
+                # API errors: transient ones are retried as-is, permanent
+                # ones (e.g. 4xx) fail immediately without a fallback.
+                if _is_transient_error(exc):
+                    last_error = exc
+                else:
+                    raise
+            else:
+                # Streaming rejected outright (a non-API error, e.g. the
+                # proxy not accepting ``stream``): fall back once to a
+                # non-streaming request; a transient failure there is
+                # retried the same way.
+                try:
+                    return _request_once(client, model, messages, streaming=False)
+                except Exception as fallback_exc:
+                    if isinstance(fallback_exc, OpenAIError) and _is_transient_error(
+                        fallback_exc,
+                    ):
+                        last_error = fallback_exc
+                    else:
+                        raise
+            if attempt >= len(retry_delays):
+                break
+            delay = retry_delays[attempt]
+            if console is not None:
+                console.print(
+                    f"Model request failed ({exc}); retrying in {delay:g}s "
+                    f"(attempt {attempt + 2} of {len(retry_delays) + 1})…",
+                )
+            sleep(delay)
+            attempt += 1
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("Model request failed without an error.")  # pragma: no cover
 
 
 def _handle_completion(
@@ -377,13 +546,25 @@ def _handle_completion(
 def _consume_stream(
     console: Console,
     stream: Any,  # noqa: ANN401
+    *,
+    deadline: float | None = None,
 ) -> tuple[str, list[_ToolCall], dict[str, Any], int | None]:
-    """Consume a streamed response, showing reasoning live as it arrives."""
+    """Consume a streamed response, showing reasoning live as it arrives.
+
+    When ``deadline`` (a ``time.monotonic()`` timestamp) is given, the
+    stream is abandoned with :class:`StepTimeoutError` once it passes,
+    so a stalled proxy cannot hang the step forever.
+    """
     content_parts: list[str] = []
     by_index: dict[int, _ToolCall] = {}
     usage: int | None = None
     display = ReasoningDisplay(console)
     for chunk in stream:
+        if deadline is not None and time.monotonic() > deadline:
+            display.stop()
+            raise StepTimeoutError(
+                "step exceeded the step timeout and was cancelled",
+            )
         chunk_usage = _extract_usage(chunk)
         if chunk_usage is not None:
             usage = chunk_usage
@@ -420,28 +601,68 @@ def _consume_stream(
     return content, tool_calls, assistant_message, usage
 
 
+def _fetch_step(  # noqa: PLR0913
+    console: Console,
+    client: _ChatClient,
+    model: str,
+    messages: list[ChatCompletionMessageParam],
+    *,
+    step_timeout: float | None,
+    sleep: Callable[[float], None],
+) -> tuple[str, list[_ToolCall], Any, int | None]:
+    """Fetch and parse one model response within the step timeout.
+
+    The request runs under :func:`run_with_timeout`; if the returned
+    stream stalls, stream consumption is checked against the same
+    deadline (:func:`_consume_stream` raises :class:`StepTimeoutError`
+    once it passes). A :class:`StepTimeoutError` propagates to
+    :func:`run_agent`, which reports it and ends the run. Transient
+    request failures are retried inside :func:`_request_response`.
+    """
+    response_or_stream = run_with_timeout(
+        _request_response,
+        (client, model, messages),
+        {"console": console, "sleep": sleep},
+        timeout=step_timeout,
+        sleep=sleep,
+    )
+    if hasattr(response_or_stream, "choices"):
+        return _handle_completion(console, response_or_stream)
+    deadline = (
+        None
+        if not step_timeout or step_timeout <= 0
+        else time.monotonic() + step_timeout
+    )
+    return _consume_stream(console, response_or_stream, deadline=deadline)
+
+
 # The agent loop
 def run_agent(  # noqa: PLR0913
     client: _ChatClient,
     model: str,
     task: str,
     *,
-    max_steps: int = MAX_STEPS,
+    step_timeout: float | None = DEFAULT_STEP_TIMEOUT,
     console: Console | None = None,
     context_limit: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Run the agent loop until the model stops calling tools.
 
     Each model response that requests tool calls is executed locally
-    and the results are fed back into the conversation. The loop ends
-    when a response has no tool calls, or after ``max_steps`` model
-    calls (only function tool calls are registered; other tool-call
-    types are skipped).
+    and the results are fed back into the conversation. The loop is
+    unbounded: it ends when a response has no tool calls (only
+    function tool calls are registered; other tool-call types are
+    skipped). Protection against a stuck run comes from the step
+    timeout (each model request/stream consumption and each tool
+    execution is cancelled after ``step_timeout`` seconds) and from
+    the loop guard, not from a step cap.
 
     Responses are requested as a stream so reasoning and content
     appear live; a proxy that rejects streaming (or returns a single
-    completion) falls back to a non-streaming request. Step headers
-    show the last reported context usage against ``context_limit``.
+    completion) falls back to a non-streaming request. Transient
+    request failures are retried with back-off. Step headers show the
+    last reported context usage against ``context_limit``.
 
     A :class:`~coding_harness.guard.LoopGuard` referees every tool
     call: repeated almost-identical actions are blocked, state
@@ -457,20 +678,23 @@ def run_agent(  # noqa: PLR0913
         {"role": "user", "content": task},
     ]
     context_used: int | None = None
-    for step in range(1, max_steps + 1):
+    step = 0
+    while True:
+        step += 1
         console.print(format_step_header(step, context_used, context_limit))
-        with elapsed_spinner(console, "Waiting for the model…"):
-            response_or_stream = _request_response(client, model, messages)
-            if hasattr(response_or_stream, "choices"):
-                content, tool_calls, assistant_message, usage = _handle_completion(
+        try:
+            with elapsed_spinner(console, "Waiting for the model…"):
+                content, tool_calls, assistant_message, usage = _fetch_step(
                     console,
-                    response_or_stream,
+                    client,
+                    model,
+                    messages,
+                    step_timeout=step_timeout,
+                    sleep=sleep,
                 )
-            else:
-                content, tool_calls, assistant_message, usage = _consume_stream(
-                    console,
-                    response_or_stream,
-                )
+        except StepTimeoutError as exc:
+            console.print(f"[Stopped]: {exc}")
+            return
         if usage is not None:
             context_used = usage
         messages.append(
@@ -485,8 +709,15 @@ def run_agent(  # noqa: PLR0913
         if content:
             console.print(message_panel(content))
 
-        _execute_tool_calls(console, step, tool_calls, messages, guard=guard)
-    console.print("\n[Stopped]: Reached maximum steps.")
+        _execute_tool_calls(
+            console,
+            step,
+            tool_calls,
+            messages,
+            guard=guard,
+            step_timeout=step_timeout,
+            sleep=sleep,
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -505,6 +736,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Model to use. If not given, the first model provided by the "
         "proxy (via GET /models) is used.",
+    )
+    parser.add_argument(
+        "--step-timeout",
+        "--step_timeout",
+        dest="step_timeout",
+        type=float,
+        default=DEFAULT_STEP_TIMEOUT,
+        help="Seconds allowed for one agent step (model request plus stream "
+        f"consumption, or one tool execution) before it is cancelled "
+        f"(default: {DEFAULT_STEP_TIMEOUT:g}). 0 disables the timeout.",
     )
     return parser.parse_args(argv)
 
@@ -599,6 +840,12 @@ def main(argv: list[str] | None = None, *, console: Console | None = None) -> in
         f"Current directory: {Path.cwd()}\n"
     )
     prompt += f"You can use the following tools: {', '.join(tool_names())}\n"
+    prompt += (
+        f"run_shell commands time out after {SHELL_TIMEOUT_SECONDS}s and are "
+        "killed (whole process group, SIGKILL); partial output and the exit "
+        "code are still reported, so keep commands bounded and prefer "
+        "non-interactive, terminating commands.\n"
+    )
     prompt += "Read AGENTS.md if it exists.\n"
     prompt += "Implement TASK.md if it exists.\n"
     console.print(prompt)
@@ -606,6 +853,7 @@ def main(argv: list[str] | None = None, *, console: Console | None = None) -> in
         cast("_ChatClient", client),
         model,
         prompt,
+        step_timeout=args.step_timeout,
         console=console,
         context_limit=context_limit,
     )

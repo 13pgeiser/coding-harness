@@ -55,6 +55,7 @@ __all__ = [
     "tool_panel",
     "visible_reasoning_lines",
     "warn_if_not_in_docker",
+    "warning_panel",
 ]
 
 #: Maximum number of lines displayed for a tool result (``0`` disables).
@@ -276,6 +277,20 @@ def guard_panel(text: str, *, title: str = "Loop detected") -> Panel:
         Text(text, style="bold red"),
         title=title,
         border_style="red",
+    )
+
+
+def warning_panel(text: str, *, title: str = "Tool output truncated") -> Panel:
+    """Return a yellow panel flagging a truncated tool result.
+
+    Used when a tool result exceeded ``MAX_TOOL_TOKENS`` and was cut
+    before reaching the model (the model sees the notice inside the
+    truncated result itself; this panel makes it visible to the user).
+    """
+    return Panel(
+        Text(text, style="bold yellow"),
+        title=title,
+        border_style="yellow",
     )
 
 
@@ -509,7 +524,19 @@ def render_tool_result(
     *,
     max_lines: int = MAX_TOOL_LINES,
 ) -> None:
-    """Render a white panel with the (display-capped) result of a tool."""
+    """Render a white panel with the (display-capped) result of a tool.
+
+    A result carrying the truncation marker (over ``MAX_TOOL_TOKENS``
+    tokens) is also flagged with a yellow warning panel, so the user
+    sees that the model only received the head of the output.
+    """
+    if "[output truncated" in result:
+        console.print(
+            warning_panel(
+                f"{name} output exceeded the token limit and was truncated "
+                "before being sent to the model.",
+            ),
+        )
     if result.startswith(("Error executing", "Unknown tool")):
         console.print(
             tool_panel(
