@@ -49,7 +49,7 @@ Minimal coding harness.
   appends that instruction; with neither, `main()` prints a red
   `error_panel` and returns 1. The agent loop
   is unbounded (no step cap); each step is bounded by
-  `--step-timeout` (default 1800s; `0` disables it), enforced by
+  `--step-timeout` (default 3600s; `0` disables it), enforced by
   `run_with_timeout` (model request + stream consumption, with a
   stream deadline) and per tool execution, and transient model
   request failures (connection errors, timeouts, 429/5xx) are
@@ -57,7 +57,12 @@ Minimal coding harness.
   responses (falling back to a non-streaming request when the proxy
   rejects streaming), shows reasoning live, and prints step headers
   with the context usage reported by the proxy against the context
-  limit from `client.models.list()` (`resolve_context_limit`).
+  limit from `client.models.list()` (`resolve_context_limit`). Every
+  agent request carries the `reasoning_effort` selected by
+  `--reasoning-effort` (low/medium/high/xhigh, default high, sent
+  via the SDK's `reasoning_effort` parameter on streaming, fallback
+  and retried attempts alike); the stateless compaction summary
+  request sends no reasoning effort.
 - `coding_harness/guard.py` contains the loop guard (`LoopGuard`):
   it referees every tool call before it runs and observes every
   result afterwards. Three detectors: identical/near-identical
@@ -85,7 +90,12 @@ Minimal coding harness.
   start-up errors (no task given) are a red `error_panel`, and
   spinners count elapsed seconds
   (`ElapsedSecondsColumn`, e.g. `3.2s`) while waiting for the model
-  or a tool. Displayed tool output is capped
+  or a tool; when a step timeout bounds the wait, the timer also
+  shows the time left until the step would be cancelled
+  (`<elapsed>s / <remaining>s`, e.g. `50.7s / 3549.3s` for the
+  3600s default). The timer renders in `dark_orange` — the same
+  vivid orange as the reasoning panel — instead of Rich's default
+  yellow `progress.elapsed` style. Displayed tool output is capped
   at `MAX_TOOL_LINES=50` lines (`0` disables capping) with a
   hidden-line count; a result truncated by `MAX_TOOL_TOKENS` is
   flagged with a yellow `warning_panel` for the user (the model
@@ -154,7 +164,7 @@ Runtime dependencies are in `requirements.txt`; dev-only dependencies
 
 ## Command line parameters
 
-Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--prompt TEXT] [--session PATH]"`
+Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--reasoning-effort LEVEL] [--prompt TEXT] [--session PATH]"`
 
 - `--base-url` (alias `--base_url`): base URL of the OpenAI-compatible
   proxy. Default: `http://localhost:9931/v1`.
@@ -162,7 +172,10 @@ Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS]
   is the first one the proxy provides (`client.models.list()`).
 - `--step-timeout` (alias `--step_timeout`): seconds allowed for one
   agent step (model request plus stream consumption, or one tool
-  execution) before it is cancelled. Default: `1800`. `0` disables it.
+  execution) before it is cancelled. Default: `3600`. `0` disables it.
+- `--reasoning-effort`: reasoning effort sent as `reasoning_effort`
+  with every agent request. One of `low`, `medium`, `high`, `xhigh`.
+  Default: `high`.
 - `--prompt`: task prompt to run, appended verbatim to the system
   prompt. Default: `None`. When given it replaces the default task:
   the `Implement TASK.md if it exists.` instruction is not added,

@@ -24,6 +24,7 @@ from coding_harness.ui import (
     error_panel,
     format_context_usage,
     format_elapsed_seconds,
+    format_elapsed_seconds_with_remaining,
     format_step_header,
     guard_panel,
     is_in_docker,
@@ -452,6 +453,42 @@ def test_elapsed_spinner_counts_up_while_block_runs() -> None:
     assert elapsed == sorted(elapsed)
     assert elapsed[-1] >= 1.0
     assert "0:00:00" not in output
+    # Without a budget there is no remaining-time part.
+    assert "/ " not in output
+
+
+def test_elapsed_spinner_shows_remaining_time_until_step_exhaustion() -> None:
+    """With a total, the timer counts down the step budget alongside elapsed."""
+    console, stream = _console(force_terminal=True, width=80)
+    with elapsed_spinner(console, "Waiting for the model…", total=3600.0):
+        time.sleep(1.25)
+    output = stream.getvalue()
+    pairs = [
+        (float(elapsed), float(remaining))
+        for elapsed, remaining in re.findall(r"(\d+\.\d)s / (\d+\.\d)s", output)
+    ]
+    assert pairs, "spinner never rendered a remaining time"
+    assert [elapsed for elapsed, _remaining in pairs] == sorted(
+        elapsed for elapsed, _remaining in pairs
+    )
+    assert [remaining for _elapsed, remaining in pairs] == sorted(
+        (remaining for _elapsed, remaining in pairs), reverse=True
+    )
+    assert pairs[-1][0] >= 1.0
+    assert pairs[-1][1] <= 3599.0
+    assert all(abs(elapsed + remaining - 3600.0) <= 0.2 for elapsed, remaining in pairs)
+    # The timer is rendered in the reasoning panel's vivid orange.
+    assert "\x1b[38;5;208m" in output
+    assert "\x1b[33m" not in output
+
+
+def test_elapsed_spinner_zero_total_shows_only_elapsed() -> None:
+    console, stream = _console(width=80)
+    with elapsed_spinner(console, "Waiting for the model…", total=0.0):
+        time.sleep(0.01)
+    output = stream.getvalue()
+    assert "0.0s" in output
+    assert "/ " not in output
 
 
 @pytest.mark.parametrize(
@@ -471,11 +508,11 @@ def test_format_elapsed_seconds(elapsed: float | None, expected: str) -> None:
 
 
 def test_elapsed_seconds_column_renders_live_and_finished_tasks() -> None:
-    def _task(*, start: float | None, now: float) -> Task:
+    def _task(*, start: float | None, now: float, total: float | None = None) -> Task:
         task = Task(
             id=TaskID(0),
             description="waiting",
-            total=None,
+            total=total,
             completed=0,
             _get_time=lambda: now,
         )
@@ -483,12 +520,44 @@ def test_elapsed_seconds_column_renders_live_and_finished_tasks() -> None:
         return task
 
     column = ElapsedSecondsColumn()
-    assert column.render(_task(start=0.0, now=3.24)).plain == "3.2s"
+    rendered = column.render(_task(start=0.0, now=3.24))
+    assert rendered.plain == "3.2s"
+    # The timer uses the reasoning panel's vivid orange, not Rich's
+    # default yellow ``progress.elapsed`` style.
+    assert rendered.style == "dark_orange"
     # A finished task freezes on its finished_time, not the live clock.
     finished = _task(start=0.0, now=9.9)
     finished.finished_time = 2.34
     assert column.render(finished).plain == "2.3s"
     assert column.render(_task(start=None, now=9.9)).plain == "0.0s"
+    # A bounded task also shows the time left in its budget.
+    assert column.render(_task(start=0.0, now=50.7, total=3600.0)).plain == (
+        "50.7s / 3549.3s"
+    )
+    finished_bounded = _task(start=0.0, now=9.9, total=3600.0)
+    finished_bounded.finished_time = 2.34
+    assert column.render(finished_bounded).plain == "2.3s / 3597.7s"
+    # A zero total is not a budget: only the elapsed time is shown.
+    assert column.render(_task(start=0.0, now=3.24, total=0.0)).plain == "3.2s"
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "total", "expected"),
+    [
+        (None, 3600.0, "0.0s / 3600.0s"),
+        (50.7, 3600.0, "50.7s / 3549.3s"),
+        (3600.0, 3600.0, "3600.0s / 0.0s"),
+        (4000.0, 3600.0, "4000.0s / 0.0s"),
+        (-1.0, 100.0, "0.0s / 100.0s"),
+        (3.24, None, "3.2s"),
+        (3.24, 0.0, "3.2s"),
+        (3.24, -5.0, "3.2s"),
+    ],
+)
+def test_format_elapsed_seconds_with_remaining(
+    elapsed: float | None, total: float | None, expected: str
+) -> None:
+    assert format_elapsed_seconds_with_remaining(elapsed, total) == expected
 
 
 def test_reasoning_display_batch_mode_prints_once_on_stop() -> None:

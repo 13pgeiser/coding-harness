@@ -43,6 +43,7 @@ __all__ = [
     "error_panel",
     "format_context_usage",
     "format_elapsed_seconds",
+    "format_elapsed_seconds_with_remaining",
     "format_step_header",
     "guard_panel",
     "is_in_docker",
@@ -361,6 +362,23 @@ def format_elapsed_seconds(elapsed: float | None) -> str:
     return f"{max(0.0, elapsed or 0.0):.1f}s"
 
 
+def format_elapsed_seconds_with_remaining(
+    elapsed: float | None, total: float | None
+) -> str:
+    """Format elapsed seconds together with the time left in a budget.
+
+    With a positive ``total`` (the step timeout bounding the wait)
+    the result is ``"<elapsed>s / <remaining>s"``, e.g.
+    ``"50.7s / 3549.3s"``; the remaining time is clamped at zero once
+    the budget is exhausted. Without a positive total only the
+    elapsed time is shown.
+    """
+    if total is None or total <= 0:
+        return format_elapsed_seconds(elapsed)
+    remaining = total - max(0.0, elapsed or 0.0)
+    return f"{format_elapsed_seconds(elapsed)} / {max(0.0, remaining):.1f}s"
+
+
 class ElapsedSecondsColumn(ProgressColumn):
     """Render the time elapsed for a task as seconds, e.g. ``3.2s``.
 
@@ -368,25 +386,46 @@ class ElapsedSecondsColumn(ProgressColumn):
     plain seconds count with one decimal place, so a wait of a few
     seconds is visible instead of reading ``0:00:00``. The live value
     comes from ``task.elapsed``; once the task finishes it freezes
-    on ``task.finished_time``, mirroring ``TimeElapsedColumn``.
+    on ``task.finished_time``, mirroring ``TimeElapsedColumn``. When
+    the task has a positive ``total`` (the step timeout bounding the
+    wait) the remaining time is shown too, as
+    ``"<elapsed>s / <remaining>s"``.
+
+    The value is rendered in ``dark_orange`` — the same vivid orange
+    as the reasoning panel — instead of Rich's default yellow
+    ``progress.elapsed`` style, so the timer matches the reasoning
+    colour on 256-colour consoles.
     """
 
     def render(self, task: Task) -> Text:
-        """Show the elapsed time in seconds for ``task``."""
+        """Show the elapsed (and, when bounded, remaining) time for ``task``."""
         elapsed = task.finished_time if task.finished else task.elapsed
-        return Text(format_elapsed_seconds(elapsed), style="progress.elapsed")
+        return Text(
+            format_elapsed_seconds_with_remaining(elapsed, task.total),
+            style="dark_orange",
+        )
 
 
 @contextmanager
-def elapsed_spinner(console: Console, label: str) -> Generator[None, None, None]:
-    """Show a spinner counting elapsed seconds while the block runs."""
+def elapsed_spinner(
+    console: Console, label: str, *, total: float | None = None
+) -> Generator[None, None, None]:
+    """Show a spinner counting elapsed seconds while the block runs.
+
+    With a positive ``total`` (the step timeout bounding the block)
+    the timer also shows the time remaining until the step would be
+    cancelled, as ``"<elapsed>s / <remaining>s"``. Without one, only
+    the elapsed time is shown.
+    """
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         ElapsedSecondsColumn(),
         console=console,
     ) as progress:
-        progress.add_task(label, total=None)
+        progress.add_task(
+            label, total=total if total is not None and total > 0 else None
+        )
         yield
 
 

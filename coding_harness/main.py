@@ -60,6 +60,7 @@ __all__ = [
     "COMPACTION_MIN_REMAINING",
     "COMPACTION_RATIO",
     "DEFAULT_BASE_URL",
+    "DEFAULT_REASONING_EFFORT",
     "DEFAULT_SESSION_FILE",
     "DEFAULT_STEP_TIMEOUT",
     "KEEP_RECENT_MESSAGES",
@@ -90,7 +91,14 @@ DEFAULT_BASE_URL = "http://localhost:9931/v1"
 #: Default cap (seconds) on one agent step: the model request (plus
 #: stream consumption) or the tool execution. A step exceeding it is
 #: abandoned and reported instead of hanging the run forever.
-DEFAULT_STEP_TIMEOUT = 1800.0
+DEFAULT_STEP_TIMEOUT = 3600.0
+#: Reasoning efforts accepted by ``--reasoning-effort``, in increasing
+#: order: the ``reasoning_effort`` parameter of the chat-completions
+#: request (OpenAI's ``ReasoningEffort`` literal).
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+#: Default reasoning effort: the one OpenAI-compatible proxies accept
+#: most widely (``high``).
+DEFAULT_REASONING_EFFORT = "high"
 #: Back-off delays (seconds) between retries of a transient model
 #: request failure: the first retry waits 5s, then 15s, 60s, 240s.
 RETRY_DELAYS = (5.0, 15.0, 60.0, 240.0)
@@ -112,6 +120,7 @@ class _Completions(Protocol):
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,
         timeout: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> Any:  # noqa: ANN401
         """Create a chat completion (or a stream of chunks)."""
         ...
@@ -422,7 +431,7 @@ def _execute_tool_calls(  # noqa: PLR0913
             guard.note_mutation(func_name, func_args)
         render_tool_call(console, func_name, func_args, step=step)
         try:
-            with elapsed_spinner(console, f"Running {func_name}…"):
+            with elapsed_spinner(console, f"Running {func_name}…", total=step_timeout):
                 result = run_with_timeout(
                     execute_tool,
                     (func_name, func_args),
@@ -467,6 +476,7 @@ def _request_once(  # noqa: PLR0913
     streaming: bool,
     request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
     timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> Any:  # noqa: ANN401
     """Issue one request, streaming or not.
 
@@ -474,6 +484,9 @@ def _request_once(  # noqa: PLR0913
     passes ``None`` (no tools — a stateless summary, not an agent
     step). ``timeout`` overrides the client's request timeout when
     given (compaction gets a long one; see :func:`compaction_timeout`).
+    ``reasoning_effort`` is the ``reasoning_effort`` parameter sent
+    with agent requests (``--reasoning-effort``); compaction passes
+    ``None`` and sends no reasoning effort.
     """
     if streaming:
         return client.chat.completions.create(
@@ -483,6 +496,7 @@ def _request_once(  # noqa: PLR0913
             stream=True,
             stream_options={"include_usage": True},
             timeout=timeout,
+            reasoning_effort=reasoning_effort,
         )
     return client.chat.completions.create(
         model=model,
@@ -490,6 +504,7 @@ def _request_once(  # noqa: PLR0913
         tools=request_tools,
         stream=False,
         timeout=timeout,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -503,12 +518,16 @@ def _request_response(  # noqa: PLR0913
     retry_delays: tuple[float, ...] = RETRY_DELAYS,
     request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
     timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> Any:  # noqa: ANN401
     """Request one response, preferring a stream with usage.
 
     Falls back to a non-streaming request when the proxy rejects
     streaming; a proxy that returns a single completion for a
-    streaming request is handled by the caller.
+    streaming request is handled by the caller. ``reasoning_effort``
+    is passed through to every attempt (streaming, fallback and
+    retries); compaction passes ``None`` and sends no reasoning
+    effort.
 
     Transient failures (connection errors, timeouts, 429/5xx status
     errors) are retried with ``retry_delays`` back-off between
@@ -532,6 +551,7 @@ def _request_response(  # noqa: PLR0913
                 streaming=True,
                 request_tools=request_tools,
                 timeout=timeout,
+                reasoning_effort=reasoning_effort,
             )
         except Exception as exc:  # noqa: PERF203 -- classify before retrying
             if isinstance(exc, OpenAIError):
@@ -554,6 +574,7 @@ def _request_response(  # noqa: PLR0913
                         streaming=False,
                         request_tools=request_tools,
                         timeout=timeout,
+                        reasoning_effort=reasoning_effort,
                     )
                 except Exception as fallback_exc:
                     if isinstance(fallback_exc, OpenAIError) and _is_transient_error(
@@ -678,6 +699,7 @@ def _fetch_step(  # noqa: PLR0913
     sleep: Callable[[float], None],
     request_tools: Iterable[ChatCompletionToolUnionParam] | None = tools,
     request_timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, list[_ToolCall], Any, int | None]:
     """Fetch and parse one model response within the step timeout.
 
@@ -689,7 +711,8 @@ def _fetch_step(  # noqa: PLR0913
     request failures are retried inside :func:`_request_response`.
 
     ``request_tools``/``request_timeout`` let compaction reuse this
-    path as a stateless, tool-less, long-timeout summary call.
+    path as a stateless, tool-less, long-timeout summary call, which
+    also sends no ``reasoning_effort`` (``None``).
     """
     response_or_stream = run_with_timeout(
         _request_response,
@@ -699,6 +722,7 @@ def _fetch_step(  # noqa: PLR0913
             "sleep": sleep,
             "request_tools": request_tools,
             "timeout": request_timeout,
+            "reasoning_effort": reasoning_effort,
         },
         timeout=step_timeout,
         sleep=sleep,
@@ -769,7 +793,9 @@ def _maybe_compact(  # noqa: PLR0913
         since_compaction=since_compaction,
     )
     try:
-        with elapsed_spinner(console, "Compacting context…"):
+        with elapsed_spinner(
+            console, "Compacting context…", total=compaction_timeout(step_timeout)
+        ):
             content, _tool_calls, _assistant_message, _usage = _fetch_step(
                 console,
                 client,
@@ -822,6 +848,7 @@ def run_agent(  # noqa: PLR0913
     session: SessionStore | None = None,
     initial_messages: list[ChatCompletionMessageParam] | None = None,
     resume: bool = False,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> None:
     """Run the agent loop until the model stops calling tools.
 
@@ -838,7 +865,9 @@ def run_agent(  # noqa: PLR0913
     appear live; a proxy that rejects streaming (or returns a single
     completion) falls back to a non-streaming request. Transient
     request failures are retried with back-off. Step headers show the
-    last reported context usage against ``context_limit``.
+    last reported context usage against ``context_limit``. Every
+    agent request carries ``reasoning_effort`` (``--reasoning-effort``,
+    default ``"high"``); the compaction summary request does not.
 
     A :class:`~coding_harness.guard.LoopGuard` referees every tool
     call: repeated almost-identical actions are blocked, state
@@ -875,7 +904,7 @@ def run_agent(  # noqa: PLR0913
         step += 1
         console.print(format_step_header(step, context_used, context_limit))
         try:
-            with elapsed_spinner(console, "Waiting for the model…"):
+            with elapsed_spinner(console, "Waiting for the model…", total=step_timeout):
                 content, tool_calls, assistant_message, usage = _fetch_step(
                     console,
                     client,
@@ -883,6 +912,7 @@ def run_agent(  # noqa: PLR0913
                     messages,
                     step_timeout=step_timeout,
                     sleep=sleep,
+                    reasoning_effort=reasoning_effort,
                 )
         except StepTimeoutError as exc:
             console.print(f"[Stopped]: {exc}")
@@ -955,6 +985,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Seconds allowed for one agent step (model request plus stream "
         f"consumption, or one tool execution) before it is cancelled "
         f"(default: {DEFAULT_STEP_TIMEOUT:g}). 0 disables the timeout.",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        dest="reasoning_effort",
+        choices=REASONING_EFFORTS,
+        default=DEFAULT_REASONING_EFFORT,
+        help="Reasoning effort sent as ``reasoning_effort`` with every "
+        f"agent request (default: {DEFAULT_REASONING_EFFORT}).",
     )
     parser.add_argument(
         "--prompt",
@@ -1165,6 +1203,7 @@ def main(
         session=session,
         initial_messages=initial_messages,
         resume=resume,
+        reasoning_effort=args.reasoning_effort,
     )
     # Clean exit: the session log is no longer needed. An exception
     # (crash, Ctrl-C, SIGTERM) skips this, leaving the file behind.

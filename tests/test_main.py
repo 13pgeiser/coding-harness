@@ -217,6 +217,7 @@ class FakeCompletions:
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,
         timeout: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> Any:  # noqa: ANN401
         self.calls.append(
             {
@@ -226,6 +227,7 @@ class FakeCompletions:
                 "stream": stream,
                 "stream_options": stream_options,
                 "timeout": timeout,
+                "reasoning_effort": reasoning_effort,
             },
         )
         if stream and not self._supports_streaming:
@@ -372,6 +374,7 @@ def _patch_run_agent(
         session: object = None,
         initial_messages: object = None,
         resume: bool = False,
+        reasoning_effort: str = "high",
     ) -> None:
         calls.append(
             {
@@ -384,6 +387,7 @@ def _patch_run_agent(
                 "session": session,
                 "initial_messages": initial_messages,
                 "resume": resume,
+                "reasoning_effort": reasoning_effort,
             },
         )
 
@@ -416,7 +420,9 @@ def test_tools_advertises_all_tools() -> None:
     assert main_module.tools is tool_module.tools
     assert main_module.execute_tool is tool_module.execute_tool
     assert main_module.MAX_TOOL_LINES == 50
-    assert main_module.DEFAULT_STEP_TIMEOUT == 1800.0
+    assert main_module.DEFAULT_STEP_TIMEOUT == 3600.0
+    assert main_module.DEFAULT_REASONING_EFFORT == "high"
+    assert main_module.REASONING_EFFORTS == ("low", "medium", "high", "xhigh")
     assert main_module.RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
 
 
@@ -467,7 +473,8 @@ def test_parse_args_defaults() -> None:
     args = parse_args([])
     assert args.base_url == DEFAULT_BASE_URL
     assert args.model is None
-    assert args.step_timeout == DEFAULT_STEP_TIMEOUT == 1800.0
+    assert args.step_timeout == DEFAULT_STEP_TIMEOUT == 3600.0
+    assert args.reasoning_effort == "high"
     assert args.prompt is None
 
 
@@ -485,6 +492,17 @@ def test_parse_args_step_timeout() -> None:
 def test_parse_args_step_timeout_non_numeric_exits_two() -> None:
     with pytest.raises(SystemExit) as excinfo:
         parse_args(["--step-timeout", "soon"])
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_parse_args_reasoning_effort(effort: str) -> None:
+    assert parse_args(["--reasoning-effort", effort]).reasoning_effort == effort
+
+
+def test_parse_args_reasoning_effort_invalid_exits_two() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["--reasoning-effort", "ultra"])
     assert excinfo.value.code == 2
 
 
@@ -776,6 +794,7 @@ def test_run_agent_finishes_without_tool_calls(
     assert client.completions.calls[0]["model"] == "test-model"
     assert client.completions.calls[0]["stream"] is True
     assert client.completions.calls[0]["stream_options"] == {"include_usage": True}
+    assert client.completions.calls[0]["reasoning_effort"] == "high"
     assert client.completions.calls[0]["messages"] == [
         {"role": "system", "content": ""},
         {"role": "user", "content": "Do the thing."},
@@ -919,6 +938,44 @@ def test_run_agent_reports_unknown_tool_from_real_execute_tool() -> None:
         "tool_call_id": "call-9",
         "content": "Unknown tool: nope",
     }
+
+
+def test_run_agent_sends_reasoning_effort_on_every_request() -> None:
+    client = FakeChatClient(
+        [
+            _shell_stream("1", "x"),
+            [_chunk(content="All done.")],
+        ],
+    )
+    run_agent(client, "test-model", "task", reasoning_effort="xhigh")
+    assert [call["reasoning_effort"] for call in client.completions.calls] == [
+        "xhigh",
+        "xhigh",
+    ]
+
+
+def test_request_response_sends_reasoning_effort_on_fallback_and_retry() -> None:
+    completions = _FlakyCompletions(
+        [TypeError("no stream"), _conn_error()],
+        _completion(content="ok after retry"),
+    )
+    sleeps: list[float] = []
+    result = _request_response(
+        _FlakyClient(completions),
+        "m",
+        [],
+        sleep=sleeps.append,
+        reasoning_effort="low",
+    )
+    assert result.choices[0].message.content == "ok after retry"
+    assert [c["stream"] for c in completions.calls] == [True, False, True]
+    assert [c["reasoning_effort"] for c in completions.calls] == ["low"] * 3
+
+
+def test_request_response_without_reasoning_effort_sends_none() -> None:
+    completions = _FlakyCompletions([], iter([_chunk(content="ok")]))
+    _request_response(_FlakyClient(completions), "m", [], sleep=lambda _s: None)
+    assert completions.calls == [{"stream": True, "reasoning_effort": None}]
 
 
 def test_run_agent_has_no_step_cap(
@@ -1216,9 +1273,12 @@ def test_run_agent_spinner_stays_open_while_stream_is_consumed(
     spinner_open = False
 
     @contextmanager
-    def fake_spinner(_console: Console, label: str) -> Generator[None, None, None]:
+    def fake_spinner(
+        _console: Console, label: str, *, total: float | None = None
+    ) -> Generator[None, None, None]:
         nonlocal spinner_open
         assert label == "Waiting for the model…"
+        assert total == DEFAULT_STEP_TIMEOUT
         spinner_open = True
         try:
             yield
@@ -1267,9 +1327,16 @@ def test_run_agent_spinner_counts_while_first_chunk_is_waited_for() -> None:
 
     run_agent(SlowClient(), "test-model", "task", console=console)
     output = stream.getvalue()
-    elapsed = [float(value) for value in re.findall(r"(\d+\.\d)s", output)]
-    assert elapsed == sorted(elapsed)
-    assert elapsed[-1] >= 1.0
+    pairs = [
+        (float(elapsed), float(remaining))
+        for elapsed, remaining in re.findall(r"(\d+\.\d)s / (\d+\.\d)s", output)
+    ]
+    assert pairs, "spinner never rendered a remaining time"
+    assert [elapsed for elapsed, _remaining in pairs] == sorted(
+        elapsed for elapsed, _remaining in pairs
+    )
+    assert pairs[-1][0] >= 1.0
+    assert pairs[-1][1] <= 3599.0
     assert "done" in output
 
 
@@ -1311,8 +1378,9 @@ class _FlakyCompletions:
         stream: bool = False,
         stream_options: dict[str, Any] | None = None,  # noqa: ARG002
         timeout: float | None = None,  # noqa: ARG002
+        reasoning_effort: str | None = None,
     ) -> Any:  # noqa: ANN401
-        self.calls.append({"stream": stream})
+        self.calls.append({"stream": stream, "reasoning_effort": reasoning_effort})
         if self._errors:
             raise self._errors.pop(0)
         return self._response
@@ -1812,6 +1880,7 @@ def test_main_uses_first_proxy_model(
     assert "Implement TASK.md if it exists." in prompt
     assert "run_shell commands time out after 240s" in prompt
     assert agent_calls[0]["step_timeout"] == DEFAULT_STEP_TIMEOUT
+    assert agent_calls[0]["reasoning_effort"] == "high"
     assert (
         "You can use the following tools: "
         "run_shell, read_file, write_file, edit_file" in prompt
@@ -1852,6 +1921,8 @@ def test_main_uses_explicit_model_and_base_url(
                 "explicit",
                 "--step-timeout",
                 "60",
+                "--reasoning-effort",
+                "xhigh",
                 "--prompt",
                 "Do the thing.",
             ],
@@ -1865,6 +1936,7 @@ def test_main_uses_explicit_model_and_base_url(
     assert agent_calls[0]["model"] == "explicit"
     assert agent_calls[0]["context_limit"] == 8192
     assert agent_calls[0]["step_timeout"] == 60.0
+    assert agent_calls[0]["reasoning_effort"] == "xhigh"
 
 
 def test_main_context_limit_failure_is_not_fatal(
@@ -2131,10 +2203,17 @@ def test_run_agent_compacts_when_usage_high(
         context_limit=1000,
         session=session,
     )
-    # The compaction request was stateless: no tools.
+    # The compaction request was stateless: no tools, no reasoning effort.
     compaction_call = client.completions.calls[3]
     assert compaction_call["tools"] is None
     assert compaction_call["timeout"] is None  # step_timeout=0 disables it
+    assert compaction_call["reasoning_effort"] is None
+    # Agent requests before and after the compaction keep the default.
+    assert all(
+        call["reasoning_effort"] == "high"
+        for index, call in enumerate(client.completions.calls)
+        if index != 3
+    )
     # The session recorded the summary and a compaction marker.
     types = [event["type"] for event in session.events]
     assert types.count("compaction") == 1
