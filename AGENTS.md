@@ -12,9 +12,30 @@ Minimal coding harness.
   parsing, and model resolution, and `python -m coding_harness` (via
   `coding_harness/__main__.py`) is the entry point. `main()` lists the
   tools in its prompt right after the current-directory line.
+  The agent loop requests streamed responses (falling back to a
+  non-streaming request when the proxy rejects streaming), shows
+  reasoning live, and prints step headers with the context usage
+  reported by the proxy against the context limit from
+  `client.models.list()` (`resolve_context_limit`).
+- `coding_harness/ui.py` contains the Rich terminal UI (rendering
+  only; it never changes what a tool returns to the model). All
+  consoles come from `make_console`, which forces the 256-colour
+  system (so `dark_orange` reasoning stays vivid orange on plain
+  `TERM=xterm` terminals) and disables highlighting. Tool calls and
+  results are white panels (shell stdout green, stderr red;
+  `edit_file` as a diff), model messages are vivid violet panels,
+  reasoning is a live vivid-orange panel showing only the latest
+  lines that fit the terminal (created only on the first reasoning
+  text, so no empty panel is shown before the model sends any), and
+  spinners count elapsed seconds
+  (`ElapsedSecondsColumn`, e.g. `3.2s`) while waiting for the model
+  or a tool. Displayed tool output is capped
+  at `MAX_TOOL_LINES=50` lines (`0` disables capping) with a
+  hidden-line count. Outside Docker, `main()` shows a warning banner
+  held for 2 seconds before continuing.
 - `tests/` contains the pytest suite for the package (fakes, no network):
   `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
-  `main.py`.
+  `main.py`, `tests/test_ui.py` covers `ui.py`.
 - `Makefile` manages the venv and launching the application:
   - `make setup` creates `venv/` (and installs `requirements.txt`) if it
     does not already exist.
