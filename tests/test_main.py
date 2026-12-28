@@ -7,6 +7,7 @@ import re
 import time
 from contextlib import contextmanager
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,38 +31,40 @@ from openai.types.chat.chat_completion_chunk import (
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
-from coding_harness import main as main_module
 from coding_harness import tool as tool_module
-from coding_harness.main import (
+from coding_harness.agent import _execute_tool_calls, _maybe_compact, run_agent
+from coding_harness.cli import _prompt_resume, parse_args
+from coding_harness.client import (
+    _context_length_from_entry,
+    _extract_usage,
+    _model_id,
+    resolve_context_limit,
+    resolve_model,
+)
+from coding_harness.config import (
     DEFAULT_BASE_URL,
     DEFAULT_STEP_TIMEOUT,
     RETRY_DELAYS,
-    StepTimeoutError,
-    _accumulate_tool_call,
-    _consume_stream,
-    _context_length_from_entry,
-    _execute_tool_calls,
-    _extract_usage,
-    _is_transient_error,
-    _maybe_compact,
-    _model_id,
-    _prompt_resume,
-    _request_response,
-    _ToolCall,
-    execute_tool,
-    parse_args,
-    resolve_context_limit,
-    resolve_model,
-    run_agent,
-    run_with_timeout,
+)
+from coding_harness.dispatch import execute_tool
+from coding_harness.main import (
+    DEFAULT_REASONING_EFFORT,
+    REASONING_EFFORTS,
+    main,
     tools,
 )
+from coding_harness.requests import _is_transient_error, _request_response
 from coding_harness.session import SessionStore
-from coding_harness.ui import make_console
+from coding_harness.streaming import (
+    _accumulate_tool_call,
+    _consume_stream,
+    _ToolCall,
+)
+from coding_harness.timeouts import StepTimeoutError, run_with_timeout
+from coding_harness.ui import MAX_TOOL_LINES, make_console
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
-    from pathlib import Path
 
     from openai.types.chat import (
         ChatCompletionMessageParam,
@@ -311,7 +314,7 @@ def _patch_execute_tool(
         calls.append((name, args))
         return result
 
-    monkeypatch.setattr(main_module, "execute_tool", fake_execute_tool)
+    monkeypatch.setattr("coding_harness.agent.execute_tool", fake_execute_tool)
     return calls
 
 
@@ -344,7 +347,7 @@ def _install_fake_client(
         created.append({"base_url": base_url, "api_key": api_key})
         return client
 
-    monkeypatch.setattr(main_module, "OpenAI", fake_openai)
+    monkeypatch.setattr("coding_harness.cli.OpenAI", fake_openai)
     return client
 
 
@@ -355,7 +358,7 @@ def _patch_warn(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         seen.append(console)
         return False
 
-    monkeypatch.setattr(main_module, "warn_if_not_in_docker", fake_warn)
+    monkeypatch.setattr("coding_harness.cli.warn_if_not_in_docker", fake_warn)
     return seen
 
 
@@ -391,7 +394,7 @@ def _patch_run_agent(
             },
         )
 
-    monkeypatch.setattr(main_module, "run_agent", fake_run_agent)
+    monkeypatch.setattr("coding_harness.cli.run_agent", fake_run_agent)
 
 
 # --- tools / execute_tool --------------------------------------------------
@@ -417,13 +420,14 @@ def test_tools_advertises_all_tools() -> None:
         "write_file": ["path", "content"],
         "edit_file": ["path", "old_text", "new_text"],
     }
-    assert main_module.tools is tool_module.tools
-    assert main_module.execute_tool is tool_module.execute_tool
-    assert main_module.MAX_TOOL_LINES == 50
-    assert main_module.DEFAULT_STEP_TIMEOUT == 3600.0
-    assert main_module.DEFAULT_REASONING_EFFORT == "high"
-    assert main_module.REASONING_EFFORTS == ("low", "medium", "high", "xhigh")
-    assert main_module.RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
+    assert tools is tool_module.tools
+    assert execute_tool is tool_module.execute_tool
+
+    assert MAX_TOOL_LINES == 50
+    assert DEFAULT_STEP_TIMEOUT == 3600.0
+    assert DEFAULT_REASONING_EFFORT == "high"
+    assert REASONING_EFFORTS == ("low", "medium", "high", "xhigh")
+    assert RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
 
 
 def test_execute_tool_run_shell_stdout_and_stderr() -> None:
@@ -460,7 +464,7 @@ def test_execute_tool_reports_spawn_errors(monkeypatch: pytest.MonkeyPatch) -> N
     def fake_popen(*_args: object, **_kwargs: object) -> object:
         raise OSError("no such binary")
 
-    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
     assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
         "Error executing run_shell: ",
     )
@@ -1105,7 +1109,7 @@ def test_execute_tool_calls_step_timeout_is_fed_back(
         time.sleep(5)
         return "too late"
 
-    monkeypatch.setattr(main_module, "execute_tool", slow_execute_tool)
+    monkeypatch.setattr("coding_harness.agent.execute_tool", slow_execute_tool)
     messages: list[ChatCompletionMessageParam] = []
     _execute_tool_calls(
         make_console(file=StringIO(), width=80),
@@ -1180,7 +1184,7 @@ def test_consume_stream_deadline_raises() -> None:
 
 def test_run_agent_shows_intermediate_content_and_reasoning() -> None:
     stream = StringIO()
-    console = main_module.make_console(
+    console = make_console(
         file=stream,
         force_terminal=True,
         width=80,
@@ -1216,7 +1220,7 @@ def test_run_agent_shows_intermediate_content_and_reasoning() -> None:
 
 def test_run_agent_reasoning_attribute_variant() -> None:
     stream = StringIO()
-    console = main_module.make_console(file=stream, width=80)
+    console = make_console(file=stream, width=80)
     client = FakeChatClient(
         [
             [
@@ -1285,7 +1289,7 @@ def test_run_agent_spinner_stays_open_while_stream_is_consumed(
         finally:
             spinner_open = False
 
-    monkeypatch.setattr(main_module, "elapsed_spinner", fake_spinner)
+    monkeypatch.setattr("coding_harness.agent.elapsed_spinner", fake_spinner)
 
     class SlowStream:
         def __iter__(self) -> Generator[ChatCompletionChunk, None, None]:
@@ -1716,7 +1720,7 @@ def test_run_agent_detects_state_oscillation(
     # at a narrow ambient width Rich would wrap the message so the
     # asserted phrase is split across lines.
     stream = StringIO()
-    console = main_module.make_console(file=stream, width=200)
+    console = make_console(file=stream, width=200)
 
     def fake_execute_tool(name: str, args: dict[str, Any]) -> str:
         if name == "write_file":
@@ -1724,7 +1728,7 @@ def test_run_agent_detects_state_oscillation(
             return "Overwrote"
         return "tool-output"
 
-    monkeypatch.setattr(main_module, "execute_tool", fake_execute_tool)
+    monkeypatch.setattr("coding_harness.agent.execute_tool", fake_execute_tool)
     target = str(tmp_path / "f.txt")
     (tmp_path / "f.txt").write_text("A", encoding="utf-8")
 
@@ -1865,7 +1869,7 @@ def test_main_uses_first_proxy_model(
     # TASK.md present (and no --prompt): the default task is used.
     (tmp_path / "TASK.md").write_text("Implement the feature.\n", encoding="utf-8")
 
-    assert main_module.main([]) == 0
+    assert main([]) == 0
     assert created == [{"base_url": DEFAULT_BASE_URL, "api_key": "ignored-locally"}]
     assert client.models.list_calls == 2
     assert len(warn_calls) == 1
@@ -1913,7 +1917,7 @@ def test_main_uses_explicit_model_and_base_url(
     _patch_run_agent(monkeypatch, agent_calls)
 
     assert (
-        main_module.main(
+        main(
             [
                 "--base-url",
                 "http://example.test/v1",
@@ -1952,13 +1956,13 @@ def test_main_context_limit_failure_is_not_fatal(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
 
-    assert main_module.main(["--model", "explicit", "--prompt", "Do the thing."]) == 0
+    assert main(["--model", "explicit", "--prompt", "Do the thing."]) == 0
     assert agent_calls[0]["context_limit"] is None
 
 
 def test_main_uses_provided_console(monkeypatch: pytest.MonkeyPatch) -> None:
     stream = StringIO()
-    console = main_module.make_console(file=stream, width=80)
+    console = make_console(file=stream, width=80)
     _install_fake_client(
         monkeypatch,
         [],
@@ -1967,7 +1971,7 @@ def test_main_uses_provided_console(monkeypatch: pytest.MonkeyPatch) -> None:
     warn_calls = _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, [])
 
-    assert main_module.main(["--prompt", "Do the thing."], console=console) == 0
+    assert main(["--prompt", "Do the thing."], console=console) == 0
     assert warn_calls == [console]
     assert "Using model: m" in stream.getvalue()
 
@@ -1986,7 +1990,7 @@ def test_main_returns_1_when_model_resolution_fails(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
 
-    assert main_module.main(["--prompt", "Do the thing."]) == 1
+    assert main(["--prompt", "Do the thing."]) == 1
     assert agent_calls == []
     captured = capsys.readouterr()
     assert "Error: Failed to list models from the proxy: boom" in captured.err
@@ -2018,7 +2022,7 @@ def test_main_prompt_without_trailing_newline(
     monkeypatch.chdir(tmp_path)
     created, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main(["--prompt", "Do the thing."]) == 0
+    assert main(["--prompt", "Do the thing."]) == 0
     assert created == [{"base_url": DEFAULT_BASE_URL, "api_key": "ignored-locally"}]
     assert len(agent_calls) == 1
     prompt = agent_calls[0]["task"]
@@ -2034,7 +2038,7 @@ def test_main_prompt_with_trailing_newline_kept_as_is(
     monkeypatch.chdir(tmp_path)
     _, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main(["--prompt", "Do the thing.\n"]) == 0
+    assert main(["--prompt", "Do the thing.\n"]) == 0
     prompt = agent_calls[0]["task"]
     assert prompt.endswith("Read AGENTS.md if it exists.\nDo the thing.\n")
     assert "Do the thing.\n\n" not in prompt
@@ -2047,9 +2051,9 @@ def test_main_prompt_multiline_and_empty(
     monkeypatch.chdir(tmp_path)
     _, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main(["--prompt", "First.\nSecond."]) == 0
+    assert main(["--prompt", "First.\nSecond."]) == 0
     assert agent_calls[0]["task"].endswith("First.\nSecond.\n")
-    assert main_module.main(["--prompt", ""]) == 0
+    assert main(["--prompt", ""]) == 0
     # Empty counts as given: the TASK.md instruction is still suppressed.
     assert "Implement TASK.md if it exists." not in agent_calls[1]["task"]
 
@@ -2062,7 +2066,7 @@ def test_main_prompt_wins_over_existing_task_md(
     (tmp_path / "TASK.md").write_text("Implement the feature.\n", encoding="utf-8")
     _, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main(["--prompt", "Do the thing."]) == 0
+    assert main(["--prompt", "Do the thing."]) == 0
     prompt = agent_calls[0]["task"]
     assert prompt.endswith("Do the thing.\n")
     assert "Implement TASK.md if it exists." not in prompt
@@ -2074,10 +2078,10 @@ def test_main_without_prompt_or_task_md_errors_red(
     """Neither --prompt nor TASK.md: red error, exit 1, no client/agent."""
     monkeypatch.chdir(tmp_path)
     stream = StringIO()
-    console = main_module.make_console(file=stream, force_terminal=True, width=80)
+    console = make_console(file=stream, force_terminal=True, width=80)
     created, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main([], console=console) == 1
+    assert main([], console=console) == 1
     assert created == []
     assert agent_calls == []
     output = stream.getvalue()
@@ -2093,7 +2097,7 @@ def test_main_without_prompt_or_task_md_uses_default_console(
     monkeypatch.chdir(tmp_path)
     created, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main([]) == 1
+    assert main([]) == 1
     assert created == []
     assert agent_calls == []
     assert "No task given" in capsys.readouterr().out
@@ -2106,10 +2110,10 @@ def test_main_task_md_directory_is_not_a_task(
     monkeypatch.chdir(tmp_path)
     (tmp_path / "TASK.md").mkdir()
     stream = StringIO()
-    console = main_module.make_console(file=stream, force_terminal=True, width=80)
+    console = make_console(file=stream, force_terminal=True, width=80)
     created, agent_calls = _main_prompt_helpers(monkeypatch)
 
-    assert main_module.main([], console=console) == 1
+    assert main([], console=console) == 1
     assert created == []
     assert agent_calls == []
     assert "No task given" in stream.getvalue()
@@ -2158,7 +2162,7 @@ def test_parse_args_session_defaults_and_explicit() -> None:
 
 
 def test_prompt_resume_answers(monkeypatch: pytest.MonkeyPatch) -> None:
-    path = main_module.Path("s.jsonl")
+    path = Path("s.jsonl")
     assert _prompt_resume(path, input_fn=lambda _p: "y") is True
     assert _prompt_resume(path, input_fn=lambda _p: "YES") is True
     assert _prompt_resume(path, input_fn=lambda _p: "n") is False
@@ -2199,7 +2203,7 @@ def test_run_agent_compacts_when_usage_high(
         "test-model",
         "task",
         step_timeout=0,
-        console=main_module.make_console(file=StringIO(), width=80),
+        console=make_console(file=StringIO(), width=80),
         context_limit=1000,
         session=session,
     )
@@ -2248,7 +2252,7 @@ def test_run_agent_no_compaction_when_usage_low(
         "test-model",
         "task",
         step_timeout=0,
-        console=main_module.make_console(file=StringIO(), width=80),
+        console=make_console(file=StringIO(), width=80),
         context_limit=100000,
         session=session,
     )
@@ -2272,7 +2276,7 @@ def test_run_agent_no_compaction_without_context_limit(
         "test-model",
         "task",
         step_timeout=0,
-        console=main_module.make_console(file=StringIO(), width=80),
+        console=make_console(file=StringIO(), width=80),
         session=SessionStore(tmp_path / "s.jsonl"),
     )
     assert len(client.completions.calls) == 2
@@ -2283,7 +2287,7 @@ def test_maybe_compact_noop_without_middle() -> None:
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
     ]
-    console = main_module.make_console(file=StringIO(), width=80)
+    console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
         cast("Any", FakeChatClient([])),
@@ -2313,7 +2317,7 @@ def test_maybe_compact_failure_keeps_history(tmp_path: Path) -> None:
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
     ]
     session = SessionStore(tmp_path / "s.jsonl")
-    console = main_module.make_console(file=StringIO(), width=80)
+    console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
         client,
@@ -2350,7 +2354,7 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
         cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
     ]
-    console = main_module.make_console(file=StringIO(), width=80)
+    console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
         client,
@@ -2387,7 +2391,7 @@ def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
         cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
     ]
-    console = main_module.make_console(file=StringIO(), width=80)
+    console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
         client,
@@ -2417,7 +2421,7 @@ def test_maybe_compact_without_session_uses_no_events() -> None:
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
     ]
     pending: list[int] = [7]
-    console = main_module.make_console(file=StringIO(), width=80)
+    console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
         client,
@@ -2454,7 +2458,7 @@ def test_run_agent_resume_replays_initial_messages(
         "test-model",
         "ignored task",
         step_timeout=0,
-        console=main_module.make_console(file=StringIO(), width=80),
+        console=make_console(file=StringIO(), width=80),
         session=SessionStore(tmp_path / "s.jsonl"),
         initial_messages=initial,
         resume=True,
@@ -2471,7 +2475,7 @@ def test_run_agent_resume_without_initial_messages_starts_fresh(
         "test-model",
         "task",
         step_timeout=0,
-        console=main_module.make_console(file=StringIO(), width=80),
+        console=make_console(file=StringIO(), width=80),
         session=SessionStore(tmp_path / "s.jsonl"),
         resume=True,
     )
@@ -2494,7 +2498,7 @@ def test_main_session_deleted_on_clean_exit(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main(["--prompt", "Do the thing."]) == 0
+    assert main(["--prompt", "Do the thing."]) == 0
     assert not (tmp_path / "session.jsonl").exists()
     assert agent_calls[0]["session"] is not None
     assert agent_calls[0]["resume"] is False
@@ -2521,7 +2525,7 @@ def test_main_resume_prompt_accepted(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main(["--prompt", "Do the thing."], input_fn=lambda _p: "y") == 0
+    assert main(["--prompt", "Do the thing."], input_fn=lambda _p: "y") == 0
     assert agent_calls[0]["resume"] is True
     assert agent_calls[0]["initial_messages"] == [
         {"role": "system", "content": ""},
@@ -2549,7 +2553,7 @@ def test_main_resume_prompt_declined_starts_fresh(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main(["--prompt", "Do the thing."], input_fn=lambda _p: "n") == 0
+    assert main(["--prompt", "Do the thing."], input_fn=lambda _p: "n") == 0
     assert agent_calls[0]["resume"] is False
     assert agent_calls[0]["initial_messages"] is None
     assert not session_path.exists()
@@ -2569,9 +2573,7 @@ def test_main_session_argument_overrides_default(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
     custom = tmp_path / "custom.jsonl"
-    assert (
-        main_module.main(["--session", str(custom), "--prompt", "Do the thing."]) == 0
-    )
+    assert main(["--session", str(custom), "--prompt", "Do the thing."]) == 0
     assert agent_calls[0]["session"].path == custom
     assert not custom.exists()
 
@@ -2590,7 +2592,7 @@ def test_main_session_parameter_overrides_argument(
     _patch_run_agent(monkeypatch, agent_calls)
     via_param = tmp_path / "param.jsonl"
     assert (
-        main_module.main(
+        main(
             ["--session", str(tmp_path / "arg.jsonl"), "--prompt", "Do the thing."],
             session_file=via_param,
         )

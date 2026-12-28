@@ -12,7 +12,10 @@ from typing import Any, cast
 
 import pytest
 
-from coding_harness import tool as tool_module
+from coding_harness import dispatch as dispatch_module
+from coding_harness import files as files_module
+from coding_harness import shell as shell_module
+from coding_harness import tokens as tokens_module
 from coding_harness.tool import (
     MAX_READ_LINES,
     MAX_TOOL_TOKENS,
@@ -111,14 +114,14 @@ def test_run_shell_reports_spawn_errors(
         seen.update(kwargs)
         raise exc
 
-    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(shell_module.subprocess, "Popen", fake_popen)
     with pytest.raises(ToolError, match="Failed to execute command"):
         run_shell("sleep 999")
     assert seen["shell"] is True
     assert seen["start_new_session"] is True
     assert seen["text"] is True
-    assert seen["stdout"] is tool_module.subprocess.PIPE
-    assert seen["stderr"] is tool_module.subprocess.PIPE
+    assert seen["stdout"] is shell_module.subprocess.PIPE
+    assert seen["stderr"] is shell_module.subprocess.PIPE
 
 
 def test_run_shell_timeout_kills_process_group_and_keeps_partial_output(
@@ -146,10 +149,10 @@ def test_run_shell_timeout_kills_process_group_and_keeps_partial_output(
     def fake_killpg(pgid: int, sig: int) -> None:
         killed.append((pgid, sig))
 
-    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(tool_module.os, "killpg", fake_killpg)
+    monkeypatch.setattr(shell_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(shell_module.os, "killpg", fake_killpg)
     result = run_shell("sleep 999")
-    assert killed == [(4242, tool_module.signal.SIGKILL)]
+    assert killed == [(4242, shell_module.signal.SIGKILL)]
     assert "TIMEOUT after 240s" in result
     assert "partial out" in result
     assert "partial err" in result
@@ -205,9 +208,9 @@ def test_run_shell_timeout_closes_blocked_pipes(
             return -9
 
     monkeypatch.setattr(
-        tool_module.subprocess, "Popen", lambda *_a, **_k: _BlockedProc()
+        shell_module.subprocess, "Popen", lambda *_a, **_k: _BlockedProc()
     )
-    monkeypatch.setattr(tool_module.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(shell_module.os, "killpg", lambda _pgid, _sig: None)
     result = run_shell("sleep 999", timeout=1)
     assert closed == ["stdout"]
     assert "TIMEOUT after 1s" in result
@@ -230,9 +233,9 @@ def test_run_shell_timeout_without_exit_code(monkeypatch: pytest.MonkeyPatch) ->
             return 0
 
     monkeypatch.setattr(
-        tool_module.subprocess, "Popen", lambda *_a, **_k: _UnknownProc()
+        shell_module.subprocess, "Popen", lambda *_a, **_k: _UnknownProc()
     )
-    monkeypatch.setattr(tool_module.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(shell_module.os, "killpg", lambda _pgid, _sig: None)
     result = run_shell("sleep 999", timeout=1)
     assert "TIMEOUT after 1s" in result
     assert "exit code:" not in result
@@ -253,16 +256,16 @@ def test_run_shell_communicate_error_kills_group_and_raises(
             raise OSError("pipe broke")
 
     monkeypatch.setattr(
-        tool_module.subprocess, "Popen", lambda *_a, **_k: _BrokenProc()
+        shell_module.subprocess, "Popen", lambda *_a, **_k: _BrokenProc()
     )
     monkeypatch.setattr(
-        tool_module.os,
+        shell_module.os,
         "killpg",
         lambda pgid, sig: killed.append((pgid, sig)),
     )
     with pytest.raises(ToolError, match="Failed to execute command"):
         run_shell("sleep 999")
-    assert killed == [(5152, tool_module.signal.SIGKILL)]
+    assert killed == [(5152, shell_module.signal.SIGKILL)]
 
 
 def test_kill_process_group_tolerates_raced_exit(
@@ -271,9 +274,9 @@ def test_kill_process_group_tolerates_raced_exit(
     def gone(_pgid: int, _sig: int) -> None:
         raise ProcessLookupError("already gone")
 
-    monkeypatch.setattr(tool_module.os, "killpg", gone)
+    monkeypatch.setattr(shell_module.os, "killpg", gone)
     proc = cast("Any", SimpleNamespace(pid=9999))
-    tool_module._kill_process_group(proc)  # noqa: SLF001 -- must not raise
+    shell_module._kill_process_group(proc)  # noqa: SLF001 -- must not raise
 
 
 @pytest.mark.parametrize(
@@ -294,7 +297,7 @@ def test_kill_process_group_tolerates_raced_exit(
     ],
 )
 def test_tool_timeout_seconds(args: dict[str, Any], expected: float | None) -> None:
-    assert tool_module._tool_timeout_seconds(args) == expected  # noqa: SLF001
+    assert dispatch_module._tool_timeout_seconds(args) == expected  # noqa: SLF001
 
 
 # --- read_file -------------------------------------------------------------
@@ -423,7 +426,7 @@ def test_read_file_permission_error(
     def fake_open(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
         raise PermissionError("denied")
 
-    monkeypatch.setattr(tool_module.Path, "open", fake_open)
+    monkeypatch.setattr(files_module.Path, "open", fake_open)
     with pytest.raises(ToolError, match="Cannot read file"):
         read_file(str(path))
 
@@ -503,7 +506,7 @@ def test_write_file_replace_failure_keeps_original(
     def failing_replace(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
         raise OSError("replace failed")
 
-    monkeypatch.setattr(tool_module.Path, "replace", failing_replace)
+    monkeypatch.setattr(files_module.Path, "replace", failing_replace)
     with pytest.raises(ToolError, match="Cannot write file"):
         write_file(str(path), "replacement\n")
     assert path.read_text(encoding="utf-8") == "original\n"
@@ -517,7 +520,7 @@ def test_write_file_temp_creation_failure(
     def failing_temp(*_args: object, **_kwargs: object) -> object:
         raise OSError("no temp")
 
-    monkeypatch.setattr(tool_module.tempfile, "NamedTemporaryFile", failing_temp)
+    monkeypatch.setattr(files_module.tempfile, "NamedTemporaryFile", failing_temp)
     with pytest.raises(ToolError, match="Cannot write file"):
         write_file(str(tmp_path / "a.txt"), "x")
 
@@ -531,7 +534,7 @@ def test_write_file_chmod_failure(
     def failing_chmod(self: Path, *_args: object, **_kwargs: object) -> object:  # noqa: ARG001
         raise OSError("chmod failed")
 
-    monkeypatch.setattr(tool_module.Path, "chmod", failing_chmod)
+    monkeypatch.setattr(files_module.Path, "chmod", failing_chmod)
     with pytest.raises(ToolError, match="Cannot write file"):
         write_file(str(path), "new\n")
     assert path.read_text(encoding="utf-8") == "old\n"
@@ -669,7 +672,7 @@ def test_execute_tool_reports_subprocess_errors(
     def fake_popen(*_args: object, **_kwargs: object) -> object:
         raise OSError("boom")
 
-    monkeypatch.setattr(tool_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(shell_module.subprocess, "Popen", fake_popen)
     assert execute_tool("run_shell", {"command": "sleep 999"}).startswith(
         "Error executing run_shell: ",
     )
@@ -681,7 +684,7 @@ def test_execute_tool_reports_unexpected_errors(
     def boom(_args: dict[str, Any]) -> str:
         raise RuntimeError("surprise")
 
-    monkeypatch.setitem(tool_module._HANDLERS, "read_file", boom)  # noqa: SLF001
+    monkeypatch.setitem(dispatch_module._HANDLERS, "read_file", boom)  # noqa: SLF001
     assert execute_tool("read_file", {"path": "x"}) == (
         "Error executing read_file: surprise"
     )
@@ -855,7 +858,7 @@ def test_count_tokens_encode_failure_falls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A broken encoder degrades to the char estimate, never raises."""
-    monkeypatch.setattr(tool_module, "_get_encoder", _broken_encoder)
+    monkeypatch.setattr(tokens_module, "_get_encoder", _broken_encoder)
     assert count_tokens("abcd") == 1
     assert count_tokens("hello world") == 2  # len("hello world") // 4
 
@@ -877,7 +880,7 @@ def test_truncate_tool_output_encode_failure_falls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A broken encoder falls back to character-based truncation."""
-    monkeypatch.setattr(tool_module, "_get_encoder", _broken_encoder)
+    monkeypatch.setattr(tokens_module, "_get_encoder", _broken_encoder)
     truncated = truncate_tool_output("abcdefghij" * 100, max_tokens=10)
     assert truncated.startswith("abcdefghij")
     assert "[output truncated" in truncated
@@ -902,15 +905,15 @@ def test_execute_tool_truncates_special_token_flood(tmp_path: Path) -> None:
 
 
 def test_get_encoder_failure_degrades_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tool_module, "_ENCODER_CACHE", tool_module._ENCODER_UNSET)  # noqa: SLF001
+    monkeypatch.setattr(tokens_module, "_ENCODER_CACHE", tokens_module._ENCODER_UNSET)  # noqa: SLF001
 
     def _boom(_name: str) -> object:
         raise RuntimeError("no network")
 
-    monkeypatch.setattr(tool_module.tiktoken, "get_encoding", _boom)
-    assert tool_module._get_encoder() is None  # noqa: SLF001
+    monkeypatch.setattr(tokens_module.tiktoken, "get_encoding", _boom)
+    assert tokens_module._get_encoder() is None  # noqa: SLF001
     # The failure is cached: a second call must not re-fetch.
-    assert tool_module._get_encoder() is None  # noqa: SLF001
+    assert tokens_module._get_encoder() is None  # noqa: SLF001
     assert count_tokens("hello world") == 2  # len("hello world") // 4
 
 
@@ -918,7 +921,7 @@ def test_get_encoder_failure_degrades_to_none(monkeypatch: pytest.MonkeyPatch) -
 
 
 def _cache_key() -> str:
-    return hashlib.sha1(tool_module._ENCODING_URL.encode()).hexdigest()  # noqa: SLF001, S324
+    return hashlib.sha1(tokens_module._ENCODING_URL.encode()).hexdigest()  # noqa: SLF001, S324
 
 
 def _write_bundled(tmp_path: Path, data: bytes) -> Path:
@@ -934,8 +937,8 @@ def test_bundled_encoding_path_prefers_meipass(
     meipass_file = tmp_path / "coding_harness" / "cl100k_base.tiktoken"
     meipass_file.parent.mkdir(parents=True)
     meipass_file.write_bytes(b"x")
-    monkeypatch.setattr(tool_module.sys, "_MEIPASS", str(tmp_path), raising=False)
-    assert tool_module._bundled_encoding_path() == meipass_file  # noqa: SLF001
+    monkeypatch.setattr(tokens_module.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert tokens_module._bundled_encoding_path() == meipass_file  # noqa: SLF001
 
 
 def test_bundled_encoding_path_falls_back_to_module_dir(
@@ -943,26 +946,26 @@ def test_bundled_encoding_path_falls_back_to_module_dir(
 ) -> None:
     module_file = tmp_path / "cl100k_base.tiktoken"
     module_file.write_bytes(b"x")
-    monkeypatch.setattr(tool_module.sys, "_MEIPASS", str(tmp_path), raising=False)
-    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
-    assert tool_module._bundled_encoding_path() == module_file  # noqa: SLF001
+    monkeypatch.setattr(tokens_module.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(tokens_module, "__file__", str(tmp_path / "tool.py"))
+    assert tokens_module._bundled_encoding_path() == module_file  # noqa: SLF001
 
 
 def test_bundled_encoding_path_none_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(tool_module.sys, "_MEIPASS", raising=False)
-    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
-    assert tool_module._bundled_encoding_path() is None  # noqa: SLF001
+    monkeypatch.delattr(tokens_module.sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(tokens_module, "__file__", str(tmp_path / "tool.py"))
+    assert tokens_module._bundled_encoding_path() is None  # noqa: SLF001
 
 
 def test_seed_bundled_encoding_noop_without_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(tool_module.sys, "_MEIPASS", raising=False)
-    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: None)
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    monkeypatch.delattr(tokens_module.sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(tokens_module, "__file__", str(tmp_path / "tool.py"))
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: None)
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert not (tmp_path / "data-gym-cache").exists()
 
 
@@ -970,9 +973,9 @@ def test_seed_bundled_encoding_rejects_hash_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundled = _write_bundled(tmp_path, b"not the real table")
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "cache"))
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert not (tmp_path / "cache").exists()
 
 
@@ -981,16 +984,16 @@ def test_seed_bundled_encoding_writes_cache_atomically(
 ) -> None:
     data = b"fake-but-hash-checked"
     bundled = _write_bundled(tmp_path, data)
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setattr(
-        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+        tokens_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
     )
     cache = tmp_path / "cache"
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert (cache / _cache_key()).read_bytes() == data
     # Second run with an identical cache entry is a no-op.
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert (cache / _cache_key()).read_bytes() == data
 
 
@@ -999,15 +1002,15 @@ def test_seed_bundled_encoding_replaces_stale_cache(
 ) -> None:
     data = b"fresh-table"
     bundled = _write_bundled(tmp_path, data)
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setattr(
-        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+        tokens_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
     )
     cache = tmp_path / "cache"
     cache.mkdir()
     (cache / _cache_key()).write_bytes(b"stale")
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert (cache / _cache_key()).read_bytes() == data
 
 
@@ -1019,9 +1022,9 @@ def test_seed_bundled_encoding_tolerates_unreadable_bundle(
             raise OSError("gone")
 
     monkeypatch.setattr(
-        tool_module, "_bundled_encoding_path", lambda: _Vanished(tmp_path / "x")
+        tokens_module, "_bundled_encoding_path", lambda: _Vanished(tmp_path / "x")
     )
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
 
 
 def test_seed_bundled_encoding_tolerates_unreadable_cache_entry(
@@ -1029,9 +1032,9 @@ def test_seed_bundled_encoding_tolerates_unreadable_cache_entry(
 ) -> None:
     data = b"table"
     bundled = _write_bundled(tmp_path, data)
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setattr(
-        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+        tokens_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
     )
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -1046,7 +1049,7 @@ def test_seed_bundled_encoding_tolerates_unreadable_cache_entry(
         return original_read_bytes(self)
 
     monkeypatch.setattr(Path, "read_bytes", _unreadable)
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     monkeypatch.setattr(Path, "read_bytes", original_read_bytes)
     assert (cache / _cache_key()).read_bytes() == b"stale"
 
@@ -1056,9 +1059,9 @@ def test_seed_bundled_encoding_cleans_up_temp_on_write_failure(
 ) -> None:
     data = b"table"
     bundled = _write_bundled(tmp_path, data)
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setattr(
-        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+        tokens_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
     )
     cache = tmp_path / "cache"
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
@@ -1067,7 +1070,7 @@ def test_seed_bundled_encoding_cleans_up_temp_on_write_failure(
         raise OSError("rename failed")
 
     monkeypatch.setattr(Path, "replace", _failing_replace)
-    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001
     assert not list(cache.glob("*.tmp"))
 
 
@@ -1076,20 +1079,20 @@ def test_seed_bundled_encoding_tolerates_unwritable_cache(
 ) -> None:
     data = b"table"
     bundled = _write_bundled(tmp_path, data)
-    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(tokens_module, "_bundled_encoding_path", lambda: bundled)
     monkeypatch.setattr(
-        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+        tokens_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
     )
     blocker = tmp_path / "blocker"
     blocker.write_bytes(b"file, not a dir")
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(blocker / "cache"))
-    tool_module._seed_bundled_encoding()  # noqa: SLF001  # must not raise
+    tokens_module._seed_bundled_encoding()  # noqa: SLF001  # must not raise
 
 
 def test_count_tokens_falls_back_without_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool_module, "_get_encoder", lambda: None)
+    monkeypatch.setattr(tokens_module, "_get_encoder", lambda: None)
     assert count_tokens("") == 0
     assert count_tokens("abcd") == 1
     assert count_tokens("abc") == 1
@@ -1119,7 +1122,7 @@ def test_truncate_tool_output_is_idempotent() -> None:
 def test_truncate_tool_output_fallback_without_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool_module, "_get_encoder", lambda: None)
+    monkeypatch.setattr(tokens_module, "_get_encoder", lambda: None)
     truncated = truncate_tool_output("abcdefghij" * 100, max_tokens=10)
     assert "[output truncated" in truncated
     assert truncated.startswith("abcdefghij")

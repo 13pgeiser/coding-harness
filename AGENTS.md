@@ -2,10 +2,18 @@
 
 Minimal coding harness.
 
-- `coding_harness/` is the Python package. `coding_harness/tool.py`
-  contains all the tools (`run_shell`, `read_file`, `write_file`,
-  `edit_file`), the advertised `tools` list, and `execute_tool`
-  (which reports failures as strings for the model). `read_file`
+- `coding_harness/` is the Python package, split by concern into
+  small modules; `coding_harness/main.py`, `coding_harness/tool.py`
+  and `coding_harness/ui.py` are thin compatibility facades that
+  re-export the same objects from their defining modules
+  (`tests/test_facades.py` pins the identity). The tools live in
+  `coding_harness/tool_defs.py` (advertised `tools` list and shared
+  constants), `coding_harness/files.py` (`read_file`, `write_file`,
+  `edit_file`), `coding_harness/shell.py` (`run_shell`),
+  `coding_harness/tokens.py` (token counting/truncation), and
+  `coding_harness/dispatch.py` (`execute_tool`, which reports
+  failures as strings for the model); argument validation is shared
+  in `coding_harness/tool_args.py`. `read_file`
   returns 1-based, line-numbered ranges (`start_line`/`end_line`,
   inclusive, `end_line` clamped to EOF, max 2000 lines); file writes
   are atomic (temp file in the same directory + rename, so an
@@ -27,12 +35,16 @@ Minimal coding harness.
   BPE table is normally downloaded on first use; in the frozen
   executable it is bundled inside the single file (`coding_harness.spec`
   fetches and SHA-256-verifies it at build time) and
-  `tool._seed_bundled_encoding` seeds it into tiktoken's cache (under
+  `tokens._seed_bundled_encoding` seeds it into tiktoken's cache (under
   `sys._MEIPASS` / next to the module, keyed by the SHA-1 of the URL)
   so token counting works offline; a missing/mismatched/unwritable
   bundle silently falls back to the download path.
-  `coding_harness/main.py` contains the agent loop, CLI parsing, and
-  model resolution, and `python -m coding_harness` (via
+  The harness core lives in `coding_harness/cli.py` (CLI parsing and
+  `main()`), `coding_harness/agent.py` (the agent loop),
+  `coding_harness/requests.py` (model requests, retries, step
+  timeouts), `coding_harness/streaming.py` (response parsing),
+  `coding_harness/client.py` (model resolution) and
+  `coding_harness/config.py` (CLI constants); `python -m coding_harness` (via
   `coding_harness/__main__.py`) is the entry point.
   `coding_harness/__main__.py` falls back to an absolute import when
   the relative one fails (the PyInstaller layout, where the script
@@ -77,8 +89,12 @@ Minimal coding harness.
   the user in a red `guard_panel` box and fed back as a `system`
   message; on error/oscillation detections, repetitive tool results
   are pruned from the history (`prune_messages`, keeping the first).
-- `coding_harness/ui.py` contains the Rich terminal UI (rendering
-  only; it never changes what a tool returns to the model). All
+- The Rich terminal UI (rendering only; it never changes what a
+  tool returns to the model) is split into `coding_harness/ui_panels.py`
+  (panels, formatting, diffs), `coding_harness/ui_reasoning.py`
+  (live reasoning panel and elapsed-time spinners) and
+  `coding_harness/ui_render.py` (tool-call rendering and the
+  not-in-Docker banner). All
   consoles come from `make_console`, which forces the 256-colour
   system (so `dark_orange` reasoning stays vivid orange on plain
   `TERM=xterm` terminals) and disables highlighting. Tool calls and
@@ -121,8 +137,10 @@ Minimal coding harness.
   next start. `--session`/`--session-file` selects the path
   (default `session.jsonl`).
 - `tests/` contains the pytest suite for the package (fakes, no network):
-  `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
-  `main.py`, `tests/test_ui.py` covers `ui.py`, and
+  `tests/test_tool.py` covers the tool submodules, `tests/test_main.py`
+  covers the harness core, `tests/test_ui.py` covers the UI
+  submodules, `tests/test_facades.py` pins the `main`/`tool`/`ui`
+  re-exports, and
   `tests/test_guard.py` covers `guard.py`. The suite runs in parallel
   under pytest-xdist (`-n auto` in `pyproject.toml` `addopts`, with
   pytest-cov still combining per-worker coverage to the 100% gate);

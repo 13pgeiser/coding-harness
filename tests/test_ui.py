@@ -11,7 +11,7 @@ import pytest
 from rich.progress import Task, TaskID
 from rich.text import Text
 
-from coding_harness import ui as ui_module
+from coding_harness import ui_render as ui_render_module
 from coding_harness.tool import execute_tool
 from coding_harness.ui import (
     MAX_TOOL_LINES,
@@ -255,7 +255,7 @@ def test_warn_if_not_in_docker_shows_banner_and_waits(
     def not_docker(*_args: object, **_kwargs: object) -> bool:
         return False
 
-    monkeypatch.setattr(ui_module, "is_in_docker", not_docker)
+    monkeypatch.setattr(ui_render_module, "is_in_docker", not_docker)
     slept: list[float] = []
     console, stream = _console(width=80)
     assert warn_if_not_in_docker(console, sleep=slept.append) is True
@@ -273,7 +273,7 @@ def test_warn_if_not_in_docker_silent_in_docker(
     def in_docker(*_args: object, **_kwargs: object) -> bool:
         return True
 
-    monkeypatch.setattr(ui_module, "is_in_docker", in_docker)
+    monkeypatch.setattr(ui_render_module, "is_in_docker", in_docker)
     slept: list[float] = []
     console, stream = _console(width=80)
     assert warn_if_not_in_docker(console, sleep=slept.append) is False

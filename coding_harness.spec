@@ -16,7 +16,7 @@ entry point's relative import fails there. The script imports
 use and caches it under the SHA-1 of its URL. The frozen executable may
 run offline, so the table is fetched once at build time, verified
 against the upstream SHA-256, and shipped inside the bundle
-(``--add-data``); ``coding_harness.tool._seed_bundled_encoding`` seeds
+(``--add-data``); ``coding_harness.tokens._seed_bundled_encoding`` seeds
 it into tiktoken's cache at runtime. The fetched copy is cached in
 ``build/tiktoken/`` (git-ignored) so rebuilds do not re-download it.
 """

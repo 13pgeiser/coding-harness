@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from .tool import count_tokens
+from .tokens import count_tokens
 
 if TYPE_CHECKING:
     from openai.types.chat import (
