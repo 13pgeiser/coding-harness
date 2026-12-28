@@ -40,6 +40,7 @@ __all__ = [
     "cap_lines",
     "diff_renderable",
     "elapsed_spinner",
+    "error_panel",
     "format_context_usage",
     "format_elapsed_seconds",
     "format_step_header",
@@ -272,6 +273,20 @@ def guard_panel(text: str, *, title: str = "Loop detected") -> Panel:
     detected cycle stands out from white tool panels and violet
     assistant messages. It mirrors :func:`warn_if_not_in_docker`'s
     banner in spirit but is printed inline when the guard acts.
+    """
+    return Panel(
+        Text(text, style="bold red"),
+        title=title,
+        border_style="red",
+    )
+
+
+def error_panel(text: str, *, title: str = "Error") -> Panel:
+    """Return a red panel for a fatal error shown before the run starts.
+
+    Like :func:`guard_panel`, it uses the red border and bold-red text
+    so a fatal problem (e.g. no ``--prompt`` and no ``TASK.md``) is
+    evident to the user instead of blending into normal output.
     """
     return Panel(
         Text(text, style="bold red"),

@@ -40,7 +40,14 @@ Minimal coding harness.
   root-level `__main__.py` script instead, which imports
   `coding_harness.main` absolutely. `main()` lists the tools in its
   prompt right after the current-directory line, and
-  also informs the model of the `run_shell` timeout. The agent loop
+  also informs the model of the `run_shell` timeout. The task source
+  is decided before any client/model work: an explicit `--prompt` is
+  appended verbatim (as its own final line) to the system prompt and
+  suppresses the `Implement TASK.md if it exists.` instruction, even
+  if `TASK.md` exists; without `--prompt`, a `TASK.md` file in the
+  current directory (`TASK_MD_FILE`, checked with `Path.is_file()`)
+  appends that instruction; with neither, `main()` prints a red
+  `error_panel` and returns 1. The agent loop
   is unbounded (no step cap); each step is bounded by
   `--step-timeout` (default 1800s; `0` disables it), enforced by
   `run_with_timeout` (model request + stream consumption, with a
@@ -74,7 +81,8 @@ Minimal coding harness.
   `edit_file` as a diff), model messages are vivid violet panels,
   reasoning is a live vivid-orange panel showing only the latest
   lines that fit the terminal (created only on the first reasoning
-  text, so no empty panel is shown before the model sends any), and
+  text, so no empty panel is shown before the model sends any), fatal
+  start-up errors (no task given) are a red `error_panel`, and
   spinners count elapsed seconds
   (`ElapsedSecondsColumn`, e.g. `3.2s`) while waiting for the model
   or a tool. Displayed tool output is capped
@@ -146,7 +154,7 @@ Runtime dependencies are in `requirements.txt`; dev-only dependencies
 
 ## Command line parameters
 
-Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--session PATH]"`
+Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--prompt TEXT] [--session PATH]"`
 
 - `--base-url` (alias `--base_url`): base URL of the OpenAI-compatible
   proxy. Default: `http://localhost:9931/v1`.
@@ -155,6 +163,13 @@ Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS]
 - `--step-timeout` (alias `--step_timeout`): seconds allowed for one
   agent step (model request plus stream consumption, or one tool
   execution) before it is cancelled. Default: `1800`. `0` disables it.
+- `--prompt`: task prompt to run, appended verbatim to the system
+  prompt. Default: `None`. When given it replaces the default task:
+  the `Implement TASK.md if it exists.` instruction is not added,
+  even if `TASK.md` exists. Without `--prompt`, a `TASK.md` file in
+  the current directory selects that default task; with neither, the
+  harness stops with a red error message (exit 1) before contacting
+  the proxy.
 - `--session` (alias `--session-file`): session event log to resume
   from / record into. Default: `session.jsonl` in the current
   directory. If the file already exists the user is asked whether to

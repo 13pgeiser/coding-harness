@@ -21,6 +21,7 @@ from coding_harness.ui import (
     cap_lines,
     diff_renderable,
     elapsed_spinner,
+    error_panel,
     format_context_usage,
     format_elapsed_seconds,
     format_step_header,
@@ -356,6 +357,21 @@ def test_guard_panel_is_red() -> None:
 def test_guard_panel_custom_title() -> None:
     panel = guard_panel("boom", title="Loop detected: oscillation")
     assert panel.title == "Loop detected: oscillation"
+
+
+def test_error_panel_is_red() -> None:
+    """Fatal errors must be evident: red border and bold-red text."""
+    panel = error_panel("No task given")
+    assert panel.border_style == "red"
+    assert isinstance(panel.renderable, Text)
+    assert panel.renderable.style == "bold red"
+    assert panel.title == "Error"
+    assert error_panel("boom", title="Custom").title == "Custom"
+    console, stream = _console(force_terminal=True, width=80)
+    console.print(panel)
+    output = stream.getvalue()
+    assert "No task given" in output
+    assert "\x1b[31m" in output
 
 
 def test_warning_panel_is_yellow() -> None:

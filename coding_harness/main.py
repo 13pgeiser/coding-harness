@@ -36,6 +36,7 @@ from .ui import (
     MAX_TOOL_LINES,
     ReasoningDisplay,
     elapsed_spinner,
+    error_panel,
     format_step_header,
     guard_panel,
     make_console,
@@ -64,6 +65,7 @@ __all__ = [
     "KEEP_RECENT_MESSAGES",
     "MAX_TOOL_LINES",
     "RETRY_DELAYS",
+    "TASK_MD_FILE",
     "LoopDetection",
     "LoopGuard",
     "SessionStore",
@@ -79,6 +81,11 @@ __all__ = [
     "tools",
 ]
 
+#: Task file in the current directory: without ``--prompt``, its
+#: presence selects the default task (``Implement TASK.md if it
+#: exists.`` appended to the system prompt); without either, the
+#: harness stops with an error.
+TASK_MD_FILE = "TASK.md"
 DEFAULT_BASE_URL = "http://localhost:9931/v1"
 #: Default cap (seconds) on one agent step: the model request (plus
 #: stream consumption) or the tool execution. A step exceeding it is
@@ -950,6 +957,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         f"(default: {DEFAULT_STEP_TIMEOUT:g}). 0 disables the timeout.",
     )
     parser.add_argument(
+        "--prompt",
+        dest="prompt",
+        default=None,
+        help="Task prompt to run. If given, it is used as the task and "
+        "the 'Implement TASK.md if it exists.' instruction is not "
+        "added. Without --prompt, a TASK.md file in the current "
+        "directory selects that default task; with neither, the "
+        "harness stops with an error.",
+    )
+    parser.add_argument(
         "--session",
         "--session-file",
         dest="session_file",
@@ -1058,6 +1075,13 @@ def main(
 ) -> int:
     """Run the harness: resolve the model and start the agent loop.
 
+    The task comes from ``--prompt`` when given (appended to the
+    system prompt, replacing the default task); otherwise a
+    ``TASK.md`` file in the current directory appends ``Implement
+    TASK.md if it exists.`` to the system prompt. With neither, the
+    harness prints a red error panel and returns 1 before contacting
+    the proxy.
+
     The session event log (``--session`` path, default
     ``session.jsonl``) is recorded into during the run. If the file
     already exists when the harness starts, the user is asked whether
@@ -1068,6 +1092,19 @@ def main(
     args = parse_args(argv)
     if console is None:
         console = make_console()
+    # The task source is decided before any client/model work: an
+    # explicit --prompt wins (and suppresses the TASK.md instruction,
+    # even if TASK.md exists); otherwise a TASK.md file in the current
+    # directory selects the default task; with neither the run stops
+    # with a red error instead of starting with no task.
+    if args.prompt is None and not Path(TASK_MD_FILE).is_file():
+        console.print(
+            error_panel(
+                "No task given: pass --prompt or create a TASK.md file "
+                "in the current directory.",
+            ),
+        )
+        return 1
     warn_if_not_in_docker(console)
     client = OpenAI(
         base_url=args.base_url,
@@ -1094,7 +1131,15 @@ def main(
         "non-interactive, terminating commands.\n"
     )
     prompt += "Read AGENTS.md if it exists.\n"
-    prompt += "Implement TASK.md if it exists.\n"
+    if args.prompt is None:
+        # Checked above: TASK.md exists in the current directory.
+        prompt += "Implement TASK.md if it exists.\n"
+    else:
+        # --prompt replaces the default task: append it verbatim,
+        # ensuring it is a complete line of its own.
+        prompt += args.prompt
+        if not prompt.endswith("\n"):
+            prompt += "\n"
     console.print(prompt)
     session_path = Path(session_file or args.session_file or DEFAULT_SESSION_FILE)
     session = SessionStore(session_path)

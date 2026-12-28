@@ -468,6 +468,12 @@ def test_parse_args_defaults() -> None:
     assert args.base_url == DEFAULT_BASE_URL
     assert args.model is None
     assert args.step_timeout == DEFAULT_STEP_TIMEOUT == 1800.0
+    assert args.prompt is None
+
+
+def test_parse_args_prompt() -> None:
+    assert parse_args(["--prompt", "Do the thing."]).prompt == "Do the thing."
+    assert parse_args(["--prompt", ""]).prompt == ""
 
 
 def test_parse_args_step_timeout() -> None:
@@ -1788,6 +1794,8 @@ def test_main_uses_first_proxy_model(
     )
     warn_calls = _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
+    # TASK.md present (and no --prompt): the default task is used.
+    (tmp_path / "TASK.md").write_text("Implement the feature.\n", encoding="utf-8")
 
     assert main_module.main([]) == 0
     assert created == [{"base_url": DEFAULT_BASE_URL, "api_key": "ignored-locally"}]
@@ -1844,6 +1852,8 @@ def test_main_uses_explicit_model_and_base_url(
                 "explicit",
                 "--step-timeout",
                 "60",
+                "--prompt",
+                "Do the thing.",
             ],
         )
         == 0
@@ -1870,7 +1880,7 @@ def test_main_context_limit_failure_is_not_fatal(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
 
-    assert main_module.main(["--model", "explicit"]) == 0
+    assert main_module.main(["--model", "explicit", "--prompt", "Do the thing."]) == 0
     assert agent_calls[0]["context_limit"] is None
 
 
@@ -1885,7 +1895,7 @@ def test_main_uses_provided_console(monkeypatch: pytest.MonkeyPatch) -> None:
     warn_calls = _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, [])
 
-    assert main_module.main([], console=console) == 0
+    assert main_module.main(["--prompt", "Do the thing."], console=console) == 0
     assert warn_calls == [console]
     assert "Using model: m" in stream.getvalue()
 
@@ -1904,11 +1914,133 @@ def test_main_returns_1_when_model_resolution_fails(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
 
-    assert main_module.main([]) == 1
+    assert main_module.main(["--prompt", "Do the thing."]) == 1
     assert agent_calls == []
     captured = capsys.readouterr()
     assert "Error: Failed to list models from the proxy: boom" in captured.err
     assert "Using model" not in captured.out
+
+
+# --- main --prompt / TASK.md -------------------------------------------------
+
+
+def _main_prompt_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    created: list[dict[str, str]] = []
+    agent_calls: list[dict[str, Any]] = []
+    _install_fake_client(
+        monkeypatch,
+        created,
+        response=SimpleNamespace(data=[SimpleNamespace(id="m")]),
+    )
+    _patch_warn(monkeypatch)
+    _patch_run_agent(monkeypatch, agent_calls)
+    return created, agent_calls
+
+
+def test_main_prompt_without_trailing_newline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--prompt is appended verbatim as its own final line."""
+    monkeypatch.chdir(tmp_path)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main(["--prompt", "Do the thing."]) == 0
+    assert created == [{"base_url": DEFAULT_BASE_URL, "api_key": "ignored-locally"}]
+    assert len(agent_calls) == 1
+    prompt = agent_calls[0]["task"]
+    assert "Read AGENTS.md if it exists." in prompt
+    assert prompt.endswith("Read AGENTS.md if it exists.\nDo the thing.\n")
+    assert "Implement TASK.md if it exists." not in prompt
+
+
+def test_main_prompt_with_trailing_newline_kept_as_is(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A --prompt already ending in a newline gets no extra newline."""
+    monkeypatch.chdir(tmp_path)
+    _, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main(["--prompt", "Do the thing.\n"]) == 0
+    prompt = agent_calls[0]["task"]
+    assert prompt.endswith("Read AGENTS.md if it exists.\nDo the thing.\n")
+    assert "Do the thing.\n\n" not in prompt
+
+
+def test_main_prompt_multiline_and_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Multi-line and empty --prompt values are used as given."""
+    monkeypatch.chdir(tmp_path)
+    _, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main(["--prompt", "First.\nSecond."]) == 0
+    assert agent_calls[0]["task"].endswith("First.\nSecond.\n")
+    assert main_module.main(["--prompt", ""]) == 0
+    # Empty counts as given: the TASK.md instruction is still suppressed.
+    assert "Implement TASK.md if it exists." not in agent_calls[1]["task"]
+
+
+def test_main_prompt_wins_over_existing_task_md(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--prompt suppresses the TASK.md instruction even if TASK.md exists."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").write_text("Implement the feature.\n", encoding="utf-8")
+    _, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main(["--prompt", "Do the thing."]) == 0
+    prompt = agent_calls[0]["task"]
+    assert prompt.endswith("Do the thing.\n")
+    assert "Implement TASK.md if it exists." not in prompt
+
+
+def test_main_without_prompt_or_task_md_errors_red(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Neither --prompt nor TASK.md: red error, exit 1, no client/agent."""
+    monkeypatch.chdir(tmp_path)
+    stream = StringIO()
+    console = main_module.make_console(file=stream, force_terminal=True, width=80)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main([], console=console) == 1
+    assert created == []
+    assert agent_calls == []
+    output = stream.getvalue()
+    assert "Error" in output
+    assert "No task given: pass --prompt or create a TASK.md file" in output
+    assert "\x1b[31m" in output  # red
+
+
+def test_main_without_prompt_or_task_md_uses_default_console(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The early error also fires with the default (console=None) path."""
+    monkeypatch.chdir(tmp_path)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main([]) == 1
+    assert created == []
+    assert agent_calls == []
+    assert "No task given" in capsys.readouterr().out
+
+
+def test_main_task_md_directory_is_not_a_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A TASK.md directory does not count: only a regular file does."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").mkdir()
+    stream = StringIO()
+    console = main_module.make_console(file=stream, force_terminal=True, width=80)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main_module.main([], console=console) == 1
+    assert created == []
+    assert agent_calls == []
+    assert "No task given" in stream.getvalue()
 
 
 # --- compaction integration --------------------------------------------------
@@ -2283,7 +2415,7 @@ def test_main_session_deleted_on_clean_exit(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main([]) == 0
+    assert main_module.main(["--prompt", "Do the thing."]) == 0
     assert not (tmp_path / "session.jsonl").exists()
     assert agent_calls[0]["session"] is not None
     assert agent_calls[0]["resume"] is False
@@ -2310,7 +2442,7 @@ def test_main_resume_prompt_accepted(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main([], input_fn=lambda _p: "y") == 0
+    assert main_module.main(["--prompt", "Do the thing."], input_fn=lambda _p: "y") == 0
     assert agent_calls[0]["resume"] is True
     assert agent_calls[0]["initial_messages"] == [
         {"role": "system", "content": ""},
@@ -2338,7 +2470,7 @@ def test_main_resume_prompt_declined_starts_fresh(
     )
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
-    assert main_module.main([], input_fn=lambda _p: "n") == 0
+    assert main_module.main(["--prompt", "Do the thing."], input_fn=lambda _p: "n") == 0
     assert agent_calls[0]["resume"] is False
     assert agent_calls[0]["initial_messages"] is None
     assert not session_path.exists()
@@ -2358,7 +2490,9 @@ def test_main_session_argument_overrides_default(
     _patch_warn(monkeypatch)
     _patch_run_agent(monkeypatch, agent_calls)
     custom = tmp_path / "custom.jsonl"
-    assert main_module.main(["--session", str(custom)]) == 0
+    assert (
+        main_module.main(["--session", str(custom), "--prompt", "Do the thing."]) == 0
+    )
     assert agent_calls[0]["session"].path == custom
     assert not custom.exists()
 
@@ -2378,7 +2512,8 @@ def test_main_session_parameter_overrides_argument(
     via_param = tmp_path / "param.jsonl"
     assert (
         main_module.main(
-            ["--session", str(tmp_path / "arg.jsonl")], session_file=via_param
+            ["--session", str(tmp_path / "arg.jsonl"), "--prompt", "Do the thing."],
+            session_file=via_param,
         )
         == 0
     )
