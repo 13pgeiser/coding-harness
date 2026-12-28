@@ -23,11 +23,23 @@ Minimal coding harness.
   never collapsing them to a single special token — and degrades to
   the character estimate if encoding fails, so `count_tokens` /
   `truncate_tool_output` (and `compaction.tool_result_tokens`, which
-  wraps it) never raise on arbitrary tool output.
+  wraps it) never raise on arbitrary tool output. The `cl100k_base`
+  BPE table is normally downloaded on first use; in the frozen
+  executable it is bundled inside the single file (`coding_harness.spec`
+  fetches and SHA-256-verifies it at build time) and
+  `tool._seed_bundled_encoding` seeds it into tiktoken's cache (under
+  `sys._MEIPASS` / next to the module, keyed by the SHA-1 of the URL)
+  so token counting works offline; a missing/mismatched/unwritable
+  bundle silently falls back to the download path.
   `coding_harness/main.py` contains the agent loop, CLI parsing, and
   model resolution, and `python -m coding_harness` (via
-  `coding_harness/__main__.py`) is the entry point. `main()` lists the
-  tools in its prompt right after the current-directory line, and
+  `coding_harness/__main__.py`) is the entry point.
+  `coding_harness/__main__.py` falls back to an absolute import when
+  the relative one fails (the PyInstaller layout, where the script
+  runs with no parent package); the frozen executable uses the
+  root-level `__main__.py` script instead, which imports
+  `coding_harness.main` absolutely. `main()` lists the tools in its
+  prompt right after the current-directory line, and
   also informs the model of the `run_shell` timeout. The agent loop
   is unbounded (no step cap); each step is bounded by
   `--step-timeout` (default 1800s; `0` disables it), enforced by
@@ -94,6 +106,14 @@ Minimal coding harness.
   `tests/test_tool.py` covers `tool.py`, `tests/test_main.py` covers
   `main.py`, `tests/test_ui.py` covers `ui.py`, and
   `tests/test_guard.py` covers `guard.py`.
+- `coding_harness.spec` is the PyInstaller spec for the single-file
+  executable: it freezes the root-level `__main__.py` with
+  `tiktoken_ext.openai_public` as a hidden import (tiktoken discovers
+  encodings dynamically) and bundles the verified `cl100k_base`
+  table. `requirements-release.txt` holds the release-only
+  dependencies (PyInstaller), layered on top of `requirements.txt`
+  by `make release`/`make install` just like `requirements-dev.txt`
+  is for `make check`.
 - `Makefile` manages the venv and launching the application:
   - `make setup` creates `venv/` (and installs `requirements.txt`) if it
     does not already exist.
@@ -104,7 +124,13 @@ Minimal coding harness.
     pytest-cov) into `venv/` if needed, then runs `ruff check`,
     `ruff format --check`, `ty check`, and `pytest` with branch
     coverage. It must pass with 100% coverage.
-  - `make mrproper` removes `venv/`.
+  - `make release` installs `requirements-release.txt` (PyInstaller)
+    into `venv/` if needed, then builds the single-file executable
+    `dist/coding-harness` (`--onefile`, host platform/Python only).
+    `make install` depends on `release` and copies the executable to
+    `~/bin/coding-harness` (`INSTALL_DIR` overrides the destination).
+  - `make clean` removes `build/` and `dist/`; `make mrproper` removes
+    `venv/` (and the build artifacts).
 
 Tool configuration lives in `pyproject.toml`: `[tool.ruff]`,
 `[tool.ty]`, `[tool.pytest.ini_options]`, and `[tool.coverage.*]`.

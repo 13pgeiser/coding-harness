@@ -11,9 +11,11 @@ input or impossible operations instead of failing silently.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -57,6 +59,17 @@ SHELL_TIMEOUT_SECONDS = 240
 TRUNCATION_MARKER = "[output truncated"
 _ENCODER_UNSET = object()
 _ENCODER_CACHE: Any = _ENCODER_UNSET
+#: The tiktoken encoding used for token counting, and the upstream
+#: ``.tiktoken`` file it is loaded from. The file's SHA-1 of its URL is
+#: the cache key tiktoken uses (see :func:`_seed_bundled_encoding`).
+_ENCODING_NAME = "cl100k_base"
+_ENCODING_URL = (
+    "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+)
+#: SHA-256 of the upstream ``cl100k_base.tiktoken`` file, as declared by
+#: ``tiktoken_ext.openai_public``: a bundled copy that does not match is
+#: ignored rather than trusted.
+_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
 class ToolError(ValueError):
@@ -336,6 +349,79 @@ def _atomic_write_text(path: Path, content: str) -> None:
 # 3. Tool implementations ----------------------------------------------------
 
 
+def _bundled_encoding_path() -> Path | None:
+    """Return the bundled ``cl100k_base.tiktoken`` path, if one exists.
+
+    In a PyInstaller bundle the encoding data is unpacked under
+    ``sys._MEIPASS`` (``coding_harness.spec`` adds it with
+    ``--add-data``); in a plain checkout it sits next to this module.
+    Returns ``None`` when neither location has a copy.
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        candidate = Path(base) / "coding_harness" / "cl100k_base.tiktoken"
+        if candidate.is_file():
+            return candidate
+        # Fall through: a plain run with a stale ``_MEIPASS`` set by a
+        # parent process should still find the module-local copy.
+    candidate = Path(__file__).resolve().parent / "cl100k_base.tiktoken"
+    return candidate if candidate.is_file() else None
+
+
+def _seed_bundled_encoding() -> None:
+    """Seed tiktoken's cache from a bundled ``cl100k_base`` copy.
+
+    tiktoken downloads the encoding file on first use and caches it
+    under the SHA-1 of its URL (``TIKTOKEN_CACHE_DIR`` /
+    ``DATA_GYM_CACHE_DIR`` / ``$TMPDIR/data-gym-cache``). The frozen
+    executable may run offline, so the build ships the file inside the
+    bundle; copying it into the cache dir (atomically, and only if its
+    SHA-256 matches the upstream hash) makes the first
+    ``tiktoken.get_encoding`` work without a download. A missing,
+    mismatched, or unwritable bundle is ignored — the normal download
+    path (and, failing that, the character estimate) still applies.
+    """
+    bundled = _bundled_encoding_path()
+    if bundled is None:
+        return
+    # The fallback is always non-empty, so ``cache_dir`` is never "".
+    cache_dir = (
+        os.environ.get("TIKTOKEN_CACHE_DIR")
+        or os.environ.get("DATA_GYM_CACHE_DIR")
+        or str(Path(tempfile.gettempdir()) / "data-gym-cache")
+    )
+    try:
+        data = bundled.read_bytes()
+    except OSError:
+        return
+    if hashlib.sha256(data).hexdigest() != _ENCODING_SHA256:
+        return
+    # SHA-1 here is only tiktoken's cache-key derivation, not a security
+    # check (integrity is the SHA-256 comparison above).
+    cache_path = Path(cache_dir) / hashlib.sha1(_ENCODING_URL.encode()).hexdigest()  # noqa: S324
+    try:
+        if cache_path.is_file() and cache_path.read_bytes() == data:
+            return
+    except OSError:
+        return
+    tmp_path: Path | None = None
+    try:
+        cache_dir_path = Path(cache_dir)
+        cache_dir_path.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=cache_dir_path,
+            prefix=cache_path.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            handle.write(data)
+            tmp_path = Path(handle.name)
+        tmp_path.replace(cache_path)
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _get_encoder() -> Any:  # noqa: ANN401
     """Return a cached tiktoken encoder, or ``None`` if unavailable.
 
@@ -346,13 +432,16 @@ def _get_encoder() -> Any:  # noqa: ANN401
     failure (e.g. no network to fetch the encoding data) degrades to
     ``None``, in which case token counting and truncation fall back to
     an approximate character-based estimate instead of failing the
-    tool call.
+    tool call. A bundled encoding copy (PyInstaller bundle, see
+    :func:`_seed_bundled_encoding`) is seeded into tiktoken's cache
+    first, so the frozen executable works offline.
     """
     global _ENCODER_CACHE  # noqa: PLW0603 -- process-wide cache, by design
     if _ENCODER_CACHE is not _ENCODER_UNSET:
         return _ENCODER_CACHE
+    _seed_bundled_encoding()
     try:
-        _ENCODER_CACHE = tiktoken.get_encoding("cl100k_base")
+        _ENCODER_CACHE = tiktoken.get_encoding(_ENCODING_NAME)
     except Exception:  # noqa: BLE001 -- degrade to a fallback estimate
         _ENCODER_CACHE = None
     return _ENCODER_CACHE

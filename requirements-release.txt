@@ -1,0 +1,5 @@
+# Release-only dependencies: building the single-file executable.
+#
+# Runtime code depends only on requirements.txt; `make release` layers
+# this on top of the runtime setup (see Makefile).
+pyinstaller

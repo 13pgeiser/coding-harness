@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import pytest
 
@@ -27,9 +29,6 @@ from coding_harness.tool import (
     truncate_tool_output,
     write_file,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _write(tmp_path: Path, name: str, text: str) -> Path:
@@ -913,6 +912,178 @@ def test_get_encoder_failure_degrades_to_none(monkeypatch: pytest.MonkeyPatch) -
     # The failure is cached: a second call must not re-fetch.
     assert tool_module._get_encoder() is None  # noqa: SLF001
     assert count_tokens("hello world") == 2  # len("hello world") // 4
+
+
+# --- bundled encoding (PyInstaller) -----------------------------------------
+
+
+def _cache_key() -> str:
+    return hashlib.sha1(tool_module._ENCODING_URL.encode()).hexdigest()  # noqa: SLF001, S324
+
+
+def _write_bundled(tmp_path: Path, data: bytes) -> Path:
+    """Write a fake bundled encoding file next to the module."""
+    bundled = tmp_path / "cl100k_base.tiktoken"
+    bundled.write_bytes(data)
+    return bundled
+
+
+def test_bundled_encoding_path_prefers_meipass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meipass_file = tmp_path / "coding_harness" / "cl100k_base.tiktoken"
+    meipass_file.parent.mkdir(parents=True)
+    meipass_file.write_bytes(b"x")
+    monkeypatch.setattr(tool_module.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert tool_module._bundled_encoding_path() == meipass_file  # noqa: SLF001
+
+
+def test_bundled_encoding_path_falls_back_to_module_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module_file = tmp_path / "cl100k_base.tiktoken"
+    module_file.write_bytes(b"x")
+    monkeypatch.setattr(tool_module.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
+    assert tool_module._bundled_encoding_path() == module_file  # noqa: SLF001
+
+
+def test_bundled_encoding_path_none_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(tool_module.sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
+    assert tool_module._bundled_encoding_path() is None  # noqa: SLF001
+
+
+def test_seed_bundled_encoding_noop_without_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(tool_module.sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(tool_module, "__file__", str(tmp_path / "tool.py"))
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: None)
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert not (tmp_path / "data-gym-cache").exists()
+
+
+def test_seed_bundled_encoding_rejects_hash_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundled = _write_bundled(tmp_path, b"not the real table")
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "cache"))
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert not (tmp_path / "cache").exists()
+
+
+def test_seed_bundled_encoding_writes_cache_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"fake-but-hash-checked"
+    bundled = _write_bundled(tmp_path, data)
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(
+        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+    )
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert (cache / _cache_key()).read_bytes() == data
+    # Second run with an identical cache entry is a no-op.
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert (cache / _cache_key()).read_bytes() == data
+
+
+def test_seed_bundled_encoding_replaces_stale_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"fresh-table"
+    bundled = _write_bundled(tmp_path, data)
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(
+        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+    )
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / _cache_key()).write_bytes(b"stale")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert (cache / _cache_key()).read_bytes() == data
+
+
+def test_seed_bundled_encoding_tolerates_unreadable_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Vanished(Path):  # type: ignore[type-arg]
+        def read_bytes(self) -> bytes:
+            raise OSError("gone")
+
+    monkeypatch.setattr(
+        tool_module, "_bundled_encoding_path", lambda: _Vanished(tmp_path / "x")
+    )
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+
+
+def test_seed_bundled_encoding_tolerates_unreadable_cache_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"table"
+    bundled = _write_bundled(tmp_path, data)
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(
+        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+    )
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / _cache_key()).write_bytes(b"stale")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+
+    original_read_bytes = Path.read_bytes
+
+    def _unreadable(self: Path) -> bytes:
+        if self.name == _cache_key():
+            raise OSError("gone")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _unreadable)
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    monkeypatch.setattr(Path, "read_bytes", original_read_bytes)
+    assert (cache / _cache_key()).read_bytes() == b"stale"
+
+
+def test_seed_bundled_encoding_cleans_up_temp_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"table"
+    bundled = _write_bundled(tmp_path, data)
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(
+        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+    )
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+
+    def _failing_replace(_self: Path, _target: Path) -> Path:
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(Path, "replace", _failing_replace)
+    tool_module._seed_bundled_encoding()  # noqa: SLF001
+    assert not list(cache.glob("*.tmp"))
+
+
+def test_seed_bundled_encoding_tolerates_unwritable_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"table"
+    bundled = _write_bundled(tmp_path, data)
+    monkeypatch.setattr(tool_module, "_bundled_encoding_path", lambda: bundled)
+    monkeypatch.setattr(
+        tool_module, "_ENCODING_SHA256", hashlib.sha256(data).hexdigest()
+    )
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"file, not a dir")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(blocker / "cache"))
+    tool_module._seed_bundled_encoding()  # noqa: SLF001  # must not raise
 
 
 def test_count_tokens_falls_back_without_encoder(
