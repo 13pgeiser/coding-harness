@@ -43,6 +43,7 @@ __all__ = [
     "format_context_usage",
     "format_elapsed_seconds",
     "format_step_header",
+    "guard_panel",
     "is_in_docker",
     "make_console",
     "make_diff",
@@ -259,6 +260,22 @@ def message_panel(content: str, *, title: str = "Assistant") -> Panel:
         Text(content, style="bright_magenta"),
         title=title,
         border_style="bright_magenta",
+    )
+
+
+def guard_panel(text: str, *, title: str = "Loop detected") -> Panel:
+    """Return a red panel for a loop-detection intervention.
+
+    Interventions must be evident to the user: this is the only
+    red-bordered panel in the UI, so a blocked repeated action or a
+    detected cycle stands out from white tool panels and violet
+    assistant messages. It mirrors :func:`warn_if_not_in_docker`'s
+    banner in spirit but is printed inline when the guard acts.
+    """
+    return Panel(
+        Text(text, style="bold red"),
+        title=title,
+        border_style="red",
     )
 
 

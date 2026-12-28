@@ -24,6 +24,7 @@ from coding_harness.ui import (
     format_context_usage,
     format_elapsed_seconds,
     format_step_header,
+    guard_panel,
     is_in_docker,
     make_console,
     make_diff,
@@ -335,6 +336,25 @@ def test_make_console_forces_256_colour() -> None:
 def test_tool_panel_is_white() -> None:
     panel = tool_panel("title", "body")
     assert panel.border_style == "white"
+
+
+def test_guard_panel_is_red() -> None:
+    """Interventions must be evident: red border and red text."""
+    panel = guard_panel("Loop detected: repeated action")
+    assert panel.border_style == "red"
+    assert isinstance(panel.renderable, Text)
+    assert panel.renderable.style == "bold red"
+    console, stream = _console(force_terminal=True, width=80)
+    console.print(panel)
+    output = stream.getvalue()
+    assert "Loop detected" in output
+    assert "repeated action" in output
+    assert "\x1b[31m" in output
+
+
+def test_guard_panel_custom_title() -> None:
+    panel = guard_panel("boom", title="Loop detected: oscillation")
+    assert panel.title == "Loop detected: oscillation"
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,7 @@ from coding_harness.main import (
     DEFAULT_BASE_URL,
     _accumulate_tool_call,
     _context_length_from_entry,
+    _execute_tool_calls,
     _extract_usage,
     _model_id,
     _ToolCall,
@@ -287,15 +288,32 @@ class FakeModelsClient:
 
 def _patch_execute_tool(
     monkeypatch: pytest.MonkeyPatch,
+    result: str = "tool-output",
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
 
     def fake_execute_tool(name: str, args: dict[str, Any]) -> str:
         calls.append((name, args))
-        return "tool-output"
+        return result
 
     monkeypatch.setattr(main_module, "execute_tool", fake_execute_tool)
     return calls
+
+
+def _shell_stream(call_id: str, command: str) -> list[Any]:
+    """A one-chunk streamed response requesting one ``run_shell`` call."""
+    return [
+        _chunk(
+            tool_calls=[
+                _delta_tool_call(
+                    0,
+                    call_id=call_id,
+                    name="run_shell",
+                    arguments=json.dumps({"command": command}),
+                ),
+            ],
+        ),
+    ]
 
 
 def _install_fake_client(
@@ -1136,6 +1154,192 @@ def test_run_agent_fallback_when_streaming_rejected(
     assert client.completions.calls[0]["stream"] is True
     assert client.completions.calls[1]["stream"] is False
     assert "Finished." in capsys.readouterr().out
+
+
+# --- _execute_tool_calls (no guard) ------------------------------------------
+
+
+def test_execute_tool_calls_without_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard is optional: without one, calls run unchecked."""
+    calls = _patch_execute_tool(monkeypatch)
+    messages: list[ChatCompletionMessageParam] = []
+    _execute_tool_calls(
+        make_console(file=StringIO(), width=80),
+        1,
+        [
+            _ToolCall(
+                id="1",
+                type="function",
+                name="run_shell",
+                arguments='{"command": "echo hi"}',
+            ),
+        ],
+        messages,
+    )
+    assert calls == [("run_shell", {"command": "echo hi"})]
+    assert messages == [
+        {"role": "tool", "tool_call_id": "1", "content": "tool-output"},
+    ]
+
+
+# --- run_agent (loop guard) --------------------------------------------------
+
+
+def test_run_agent_blocks_fourth_identical_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The fourth almost-identical call is blocked, not executed."""
+    calls = _patch_execute_tool(monkeypatch)
+    client = FakeChatClient(
+        [
+            _shell_stream("1", "pytest"),
+            _shell_stream("2", "pytest"),
+            _shell_stream("3", "pytest"),
+            _shell_stream("4", "pytest"),
+            [_chunk(content="Steered away.")],
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    assert calls == [("run_shell", {"command": "pytest"})] * 3
+    # The blocked call feeds a system intervention back to the model.
+    last_messages = client.completions.calls[-1]["messages"]
+    system = [m for m in last_messages if m["role"] == "system"]
+    assert any(
+        "LOOP DETECTED" in str(m.get("content"))
+        and "Blocked repeated" in str(m.get("content"))
+        for m in system
+    )
+    out = capsys.readouterr().out
+    assert "Blocked repeated run_shell call" in out
+    assert "Steered away." in out
+
+
+def test_run_agent_guard_intervention_is_a_red_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_execute_tool(monkeypatch)
+    stream = StringIO()
+    console = make_console(file=stream, force_terminal=True, width=80)
+    client = FakeChatClient(
+        [
+            _shell_stream("1", "pytest"),
+            _shell_stream("2", "pytest"),
+            _shell_stream("3", "pytest"),
+            _shell_stream("4", "pytest"),
+            [_chunk(content="done")],
+        ],
+    )
+    run_agent(client, "test-model", "task", console=console)
+    output = stream.getvalue()
+    assert "Loop detected" in output
+    assert "\x1b[31m" in output
+
+
+def test_run_agent_detects_repeated_error_signature(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Four identical failing results trigger a detection, not a block.
+
+    The commands differ (so the identical-action detector stays
+    quiet); only the error signature repeats.
+    """
+    calls = _patch_execute_tool(
+        monkeypatch,
+        result="STDOUT:\n\nSTDERR:\nValueError: bad 42\n",
+    )
+    commands = [
+        "pytest",
+        "python3 test_app.py",
+        "make test",
+        "python -m pytest tests/",
+    ]
+    client = FakeChatClient(
+        [_shell_stream(str(i + 1), command) for i, command in enumerate(commands)]
+        + [[_chunk(content="Tried a different approach.")]],
+    )
+    run_agent(client, "test-model", "task")
+    # All four ran (error detection does not block); the 4th surfaced
+    # the intervention and pruned the repetitive tool results.
+    assert len(calls) == 4
+    last_messages = client.completions.calls[-1]["messages"]
+    assert any(
+        m["role"] == "system" and "Same error 4 times in a row" in str(m.get("content"))
+        for m in last_messages
+    )
+    tool_contents = [m.get("content") for m in last_messages if m["role"] == "tool"]
+    assert tool_contents.count("[pruned: repeated tool result omitted]") == 3
+    assert "STDERR" in str(tool_contents[0])
+    out = capsys.readouterr().out
+    assert "Same error 4 times in a row" in out
+
+
+def test_run_agent_detects_state_oscillation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """write_file A -> B -> A is flagged as a state oscillation."""
+
+    def fake_execute_tool(name: str, args: dict[str, Any]) -> str:
+        if name == "write_file":
+            (tmp_path / "f.txt").write_text(args["content"], encoding="utf-8")
+            return "Overwrote"
+        return "tool-output"
+
+    monkeypatch.setattr(main_module, "execute_tool", fake_execute_tool)
+    target = str(tmp_path / "f.txt")
+    (tmp_path / "f.txt").write_text("A", encoding="utf-8")
+
+    def _write_stream(call_id: str, content: str) -> list[Any]:
+        return [
+            _chunk(
+                tool_calls=[
+                    _delta_tool_call(
+                        0,
+                        call_id=call_id,
+                        name="write_file",
+                        arguments=json.dumps({"path": target, "content": content}),
+                    ),
+                ],
+            ),
+        ]
+
+    client = FakeChatClient(
+        [
+            _write_stream("1", "B"),
+            _write_stream("2", "A"),
+            [_chunk(content="Stopped toggling.")],
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    last_messages = client.completions.calls[-1]["messages"]
+    assert any(
+        m["role"] == "system"
+        and "returned to a previous state" in str(m.get("content"))
+        for m in last_messages
+    )
+    assert "returned to a previous state" in capsys.readouterr().out
+
+
+def test_run_agent_guard_passes_through_single_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A normal single tool call is unaffected by the guard."""
+    calls = _patch_execute_tool(monkeypatch)
+    client = FakeChatClient(
+        [
+            _shell_stream("1", "echo hi"),
+            [_chunk(content="done")],
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    assert calls == [("run_shell", {"command": "echo hi"})]
+    assert not any(
+        m["role"] == "system" and "LOOP DETECTED" in str(m.get("content"))
+        for m in client.completions.calls[-1]["messages"]
+    )
 
 
 def test_run_agent_fallback_when_stream_returns_single_completion() -> None:

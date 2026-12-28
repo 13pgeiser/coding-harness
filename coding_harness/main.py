@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from openai import OpenAI
 
+from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
 from .tool import execute_tool, tool_names, tools
 from .ui import (
     MAX_TOOL_LINES,
     ReasoningDisplay,
     elapsed_spinner,
     format_step_header,
+    guard_panel,
     make_console,
     message_panel,
     render_tool_call,
@@ -38,6 +40,8 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "MAX_STEPS",
     "MAX_TOOL_LINES",
+    "LoopDetection",
+    "LoopGuard",
     "execute_tool",
     "main",
     "parse_args",
@@ -211,17 +215,51 @@ def _accumulate_tool_call(by_index: dict[int, _ToolCall], delta: object) -> None
             entry.arguments += getattr(function, "arguments", "")
 
 
+def _guard_block_result(
+    console: Console,
+    detection: LoopDetection,
+    messages: list[ChatCompletionMessageParam],
+) -> None:
+    """Show a guard intervention in red and feed it back as a system message.
+
+    The blocked tool call is not executed. The intervention is shown
+    to the user in a red panel and appended to the conversation as a
+    ``system`` message, so the model sees the referee's verdict and
+    can pick a different approach.
+    """
+    console.print(guard_panel(format_detection(detection)))
+    messages.append(
+        cast(
+            "ChatCompletionMessageParam",
+            {
+                "role": "system",
+                "content": (
+                    "LOOP DETECTED — intervention: "
+                    + format_detection(detection)
+                    + " Do not repeat the blocked action."
+                ),
+            },
+        ),
+    )
+
+
 def _execute_tool_calls(
     console: Console,
     step: int,
     tool_calls: list[_ToolCall],
     messages: list[ChatCompletionMessageParam],
+    guard: LoopGuard | None = None,
 ) -> None:
     """Execute function tool calls, rendering each call and result.
 
     Non-function tool calls are skipped. A tool call whose arguments
     are not valid JSON is fed back to the model as an error instead
-    of being executed.
+    of being executed. When ``guard`` is given, each call is checked
+    before it runs (a detected loop blocks it and is shown in a red
+    panel) and each result is observed afterwards; an error-signature
+    or oscillation detection is likewise shown and fed back as a
+    system message, with repetitive tool results pruned from the
+    history so the loop cannot keep polluting the context.
     """
     for call in tool_calls:
         if call.type != "function":
@@ -243,6 +281,12 @@ def _execute_tool_calls(
                 ),
             )
             continue
+        if guard is not None:
+            detection = guard.check(func_name, func_args)
+            if detection is not None:
+                _guard_block_result(console, detection, messages)
+                continue
+            guard.note_mutation(func_name, func_args)
         render_tool_call(console, func_name, func_args, step=step)
         with elapsed_spinner(console, f"Running {func_name}…"):
             result = execute_tool(func_name, func_args)
@@ -257,6 +301,11 @@ def _execute_tool_calls(
                 },
             ),
         )
+        if guard is not None:
+            detection = guard.observe_result(func_name, func_args, result)
+            if detection is not None:
+                _guard_block_result(console, detection, messages)
+                prune_messages(cast("list[dict[str, Any]]", messages), keep=1)
 
 
 def _request_response(
@@ -393,9 +442,16 @@ def run_agent(  # noqa: PLR0913
     appear live; a proxy that rejects streaming (or returns a single
     completion) falls back to a non-streaming request. Step headers
     show the last reported context usage against ``context_limit``.
+
+    A :class:`~coding_harness.guard.LoopGuard` referees every tool
+    call: repeated almost-identical actions are blocked, state
+    oscillations and repeated error signatures are detected, and each
+    intervention is shown in a red panel and fed back to the model as
+    a system message.
     """
     if console is None:
         console = make_console()
+    guard = LoopGuard()
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": ""},
         {"role": "user", "content": task},
@@ -429,7 +485,7 @@ def run_agent(  # noqa: PLR0913
         if content:
             console.print(message_panel(content))
 
-        _execute_tool_calls(console, step, tool_calls, messages)
+        _execute_tool_calls(console, step, tool_calls, messages, guard=guard)
     console.print("\n[Stopped]: Reached maximum steps.")
 
 
