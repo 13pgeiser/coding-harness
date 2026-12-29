@@ -13,6 +13,7 @@ from __future__ import annotations
 from .ui_panels import (
     MAX_TOOL_LINES,
     cap_lines,
+    compaction_panel,
     diff_renderable,
     error_panel,
     format_context_usage,
@@ -48,6 +49,7 @@ __all__ = [
     "ElapsedSecondsColumn",
     "ReasoningDisplay",
     "cap_lines",
+    "compaction_panel",
     "diff_renderable",
     "elapsed_spinner",
     "error_panel",

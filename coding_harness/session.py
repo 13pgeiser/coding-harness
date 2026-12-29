@@ -10,6 +10,13 @@ resume; a resumed run replays the recorded exchanges into the
 message history, and the log keeps growing from there. When the
 program exits cleanly the file is deleted; an aborted run (crash,
 Ctrl-C, SIGTERM) leaves it behind for the next start.
+
+The log is a mirror of the live history, not an append-only diary:
+messages are stored as copies, a guard prune rewrites the log from
+the pruned live list (:meth:`SessionStore.sync_pruned`), and a
+compaction rewrites it from the compacted history
+(:meth:`SessionStore.rewrite`). A resumed run therefore replays
+exactly what the model last saw.
 """
 
 from __future__ import annotations
@@ -74,8 +81,25 @@ class SessionStore:
         self._flush()
 
     def record_message(self, message: dict[str, Any]) -> None:
-        """Record one chat message, tagged with its ``role``."""
-        self.append(str(message.get("role", "message")), message)
+        """Record one chat message, tagged with its ``role``.
+
+        The message is copied, so mutating the live history later
+        (e.g. guard pruning a tool result in place) cannot rewrite
+        what was already recorded.
+        """
+        self.append(str(message.get("role", "message")), dict(message))
+
+    def sync_pruned(self, messages: list[dict[str, Any]]) -> None:
+        """Replace the log with ``messages`` after a guard prune.
+
+        The guard prunes repetitive tool results in place in the live
+        history; without a sync the append-only log would keep the
+        full results the model no longer sees. Rewriting from the
+        live list keeps the session file a faithful mirror of the
+        history, so compaction and resume never resurrect pruned
+        content.
+        """
+        self.rewrite(messages)
 
     def record_compaction(self, summary: str, *, compacted_count: int) -> None:
         """Record a compaction event with its summary and drop count."""
@@ -83,6 +107,22 @@ class SessionStore:
             "compaction",
             {"summary": summary, "compacted_count": compacted_count},
         )
+
+    def rewrite(self, messages: list[dict[str, Any]]) -> None:
+        """Replace the whole log with ``messages``, one event per message.
+
+        Used after compaction: the log is rebuilt from the live
+        history (protected prefix + summary + recent messages) so a
+        resumed run replays exactly what the model will see, instead
+        of the full pre-compaction history. ``messages`` are stored
+        as-is (copied), so later mutation of the live list does not
+        leak into the log.
+        """
+        self._events = [
+            {"type": str(message.get("role", "message")), "payload": dict(message)}
+            for message in messages
+        ]
+        self._flush()
 
     def last_compaction_index(self) -> int | None:
         """Return the index of the last compaction event, or ``None``."""

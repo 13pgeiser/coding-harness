@@ -14,12 +14,14 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .compaction import (
+    _content_text,
     build_compaction_request,
     build_summary_message,
     compaction_timeout,
+    fit_compaction_request,
     needs_compaction,
+    previous_summary_from,
     split_for_compaction,
-    tool_result_tokens,
 )
 from .config import DEFAULT_REASONING_EFFORT, DEFAULT_STEP_TIMEOUT
 from .dispatch import execute_tool
@@ -27,6 +29,7 @@ from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
 from .requests import _fetch_step
 from .timeouts import StepTimeoutError, run_with_timeout
 from .ui_panels import (
+    compaction_panel,
     format_step_header,
     guard_panel,
     make_console,
@@ -93,9 +96,8 @@ def _record_tool_result(
     session: SessionStore | None,
     call: _ToolCall,
     result: str,
-    pending_tool_tokens: list[int] | None,
 ) -> None:
-    """Append one tool result and track its token estimate."""
+    """Append one tool result to the history and the session log."""
     _append_message(
         messages,
         session,
@@ -105,8 +107,31 @@ def _record_tool_result(
             "content": result,
         },
     )
-    if pending_tool_tokens is not None:
-        pending_tool_tokens.append(tool_result_tokens(result))
+
+
+def _observe_guard_result(  # noqa: PLR0913, PLR0917
+    console: Console,
+    guard: LoopGuard,
+    func_name: str,
+    func_args: dict[str, Any],
+    result: str,
+    messages: list[ChatCompletionMessageParam],
+    session: SessionStore | None,
+) -> None:
+    """Observe one tool result with the guard, pruning on detection.
+
+    On an error/oscillation detection the intervention is shown and
+    fed back, repetitive tool results are pruned from the live
+    history, and the session log is rewritten from the pruned
+    history so it cannot resurrect the pruned-away results.
+    """
+    detection = guard.observe_result(func_name, func_args, result)
+    if detection is None:
+        return
+    _guard_block_result(console, detection, messages, session)
+    prune_messages(cast("list[dict[str, Any]]", messages), keep=1)
+    if session is not None:
+        session.sync_pruned(cast("list[dict[str, Any]]", messages))
 
 
 def _execute_tool_calls(  # noqa: PLR0913
@@ -119,7 +144,6 @@ def _execute_tool_calls(  # noqa: PLR0913
     step_timeout: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
     session: SessionStore | None = None,
-    pending_tool_tokens: list[int] | None = None,
 ) -> None:
     """Execute function tool calls, rendering each call and result.
 
@@ -151,7 +175,7 @@ def _execute_tool_calls(  # noqa: PLR0913
                 "arguments as a JSON object."
             )
             render_tool_result(console, func_name, {}, result)
-            _record_tool_result(messages, session, call, result, pending_tool_tokens)
+            _record_tool_result(messages, session, call, result)
             continue
         if guard is not None:
             detection = guard.check(func_name, func_args)
@@ -171,12 +195,11 @@ def _execute_tool_calls(  # noqa: PLR0913
         except StepTimeoutError as exc:
             result = f"Error executing {func_name}: {exc}"
         render_tool_result(console, func_name, func_args, result)
-        _record_tool_result(messages, session, call, result, pending_tool_tokens)
+        _record_tool_result(messages, session, call, result)
         if guard is not None:
-            detection = guard.observe_result(func_name, func_args, result)
-            if detection is not None:
-                _guard_block_result(console, detection, messages, session)
-                prune_messages(cast("list[dict[str, Any]]", messages), keep=1)
+            _observe_guard_result(
+                console, guard, func_name, func_args, result, messages, session
+            )
 
 
 def _maybe_compact(  # noqa: PLR0913
@@ -189,51 +212,107 @@ def _maybe_compact(  # noqa: PLR0913
     step_timeout: float | None,
     context_limit: int | None,
     context_used: int | None,
-    pending_tool_tokens: list[int],
     sleep: Callable[[float], None],
-) -> None:
+    last_failed_at: int | None = None,
+    step: int = 0,
+) -> int | None:
     """Compact the history when the proxy-reported usage is near the limit.
 
     A no-op unless :func:`needs_compaction` triggers and there is a
     middle slice to summarise. The summary is requested statelessly
-    (no tools, long timeout) from the session events since the last
-    compaction; on success the middle slice is replaced by a single
-    summary message, the compaction is recorded in the session log,
-    and the pending tool-output estimate is cleared. A failed
-    summarisation leaves the history untouched (the next step simply
-    retries the check) and is shown as a warning panel.
+    (no tools, long timeout) from the **live** middle slice — never
+    from the session log, which may hold guard-pruned tool results
+    the model no longer sees — and fitted into ``context_limit``
+    before sending. On success the middle slice is replaced by a
+    single summary message, the session file is rewritten from the
+    new history (protected prefix + summary + recent messages), and
+    the original prompt plus the summary are shown in a blue panel.
+
+    A failed (or un-fittable) summarisation leaves the history
+    untouched and backs off: the return value records the step of the
+    failure and the next attempt is deferred until ``step`` advances
+    by at least one, so a persistent failure cannot hammer the
+    proxy every step. The step of the last failure (or ``None``)
+    is returned so the caller can track it across steps.
     """
-    if not needs_compaction(
-        context_used=context_used,
-        context_limit=context_limit,
-        pending_tool_tokens=sum(pending_tool_tokens),
-    ):
-        return
+    if last_failed_at is not None and step - last_failed_at < 1:
+        return last_failed_at
+    if not needs_compaction(context_used=context_used, context_limit=context_limit):
+        return last_failed_at
     middle, recent = split_for_compaction(messages)
     if not middle:
-        return
-    previous_summary: str | None = None
-    since_compaction: int | None = None
-    if session is not None:
-        since_compaction = session.last_compaction_index()
-        events = session.events
-        for event in reversed(events):
-            if event.get("type") == "compaction":
-                payload = event.get("payload")
-                previous_summary = (
-                    payload.get("summary")
-                    if isinstance(payload, dict)
-                    and isinstance(payload.get("summary"), str)
-                    else None
-                )
-                break
-    else:
-        events = []
-    request = build_compaction_request(
-        events,
-        previous_summary=previous_summary,
-        since_compaction=since_compaction,
+        return last_failed_at
+    summary = _request_summary(
+        console,
+        client,
+        model,
+        middle,
+        step_timeout=step_timeout,
+        context_limit=context_limit,
+        sleep=sleep,
     )
+    if summary is None:
+        return step
+    prefix_len = len(messages) - len(middle) - len(recent)
+    summary_message = build_summary_message(summary)
+    messages[prefix_len : prefix_len + len(middle)] = [
+        cast("ChatCompletionMessageParam", summary_message),
+    ]
+    if session is not None:
+        # Restart from the compacted history: clear the log and feed
+        # it the protected prefix, the summary and the recent slice.
+        session.rewrite(cast("list[dict[str, Any]]", messages))
+        session.record_compaction(summary, compacted_count=len(middle))
+    original_prompt = (
+        _content_text(messages[1].get("content")) if len(messages) > 1 else ""
+    )
+    console.print(
+        compaction_panel(
+            "Original prompt:\n\n"
+            + (original_prompt or "(no prompt)")
+            + "\n\nCompaction summary:\n\n"
+            + summary
+            + f"\n\nCompacted {len(middle)} message(s) "
+            f"({context_used} of {context_limit} tokens used).",
+            title="Context compacted",
+        ),
+    )
+    return None
+
+
+def _request_summary(  # noqa: PLR0913
+    console: Console,
+    client: _ChatClient,
+    model: str,
+    middle: list[ChatCompletionMessageParam],
+    *,
+    step_timeout: float | None,
+    context_limit: int | None,
+    sleep: Callable[[float], None],
+) -> str | None:
+    """Request a summary of ``middle``; ``None`` on any failure.
+
+    The request is built from the live middle slice (merging the
+    previous summary from the live history) and fitted into
+    ``context_limit`` before sending; an un-fittable request is
+    never sent. Failures are shown as a warning panel.
+    """
+    request = fit_compaction_request(
+        build_compaction_request(
+            middle, previous_summary=previous_summary_from(middle)
+        ),
+        context_limit=context_limit,
+    )
+    if request is None:
+        console.print(
+            warning_panel(
+                "Context compaction could not fit the summarisation "
+                "request into the context limit; continuing with the "
+                "full history.",
+                title="Compaction failed",
+            ),
+        )
+        return None
     try:
         with elapsed_spinner(
             console, "Compacting context…", total=compaction_timeout(step_timeout)
@@ -255,26 +334,8 @@ def _maybe_compact(  # noqa: PLR0913
                 title="Compaction failed",
             ),
         )
-        return
-    summary = content.strip()
-    if not summary:
-        return
-    prefix_len = len(messages) - len(middle) - len(recent)
-    summary_message = build_summary_message(summary)
-    messages[prefix_len : prefix_len + len(middle)] = [
-        cast("ChatCompletionMessageParam", summary_message),
-    ]
-    if session is not None:
-        session.record_message(summary_message)
-        session.record_compaction(summary, compacted_count=len(middle))
-    pending_tool_tokens.clear()
-    console.print(
-        warning_panel(
-            f"Compacted {len(middle)} message(s) into a summary "
-            f"({context_used} of {context_limit} tokens used).",
-            title="Context compacted",
-        ),
-    )
+        return None
+    return content.strip() or None
 
 
 # The agent loop
@@ -340,8 +401,8 @@ def run_agent(  # noqa: PLR0913
             for message in messages:
                 session.record_message(cast("dict[str, Any]", message))
     context_used: int | None = None
-    pending_tool_tokens: list[int] = []
     step = 0
+    last_compaction_failed_at: int | None = None
     while True:
         step += 1
         console.print(format_step_header(step, context_used, context_limit))
@@ -361,7 +422,6 @@ def run_agent(  # noqa: PLR0913
             return
         if usage is not None:
             context_used = usage
-            pending_tool_tokens.clear()
         _append_message(
             messages,
             session,
@@ -385,9 +445,8 @@ def run_agent(  # noqa: PLR0913
             step_timeout=step_timeout,
             sleep=sleep,
             session=session,
-            pending_tool_tokens=pending_tool_tokens,
         )
-        _maybe_compact(
+        last_compaction_failed_at = _maybe_compact(
             console,
             client,
             model,
@@ -396,6 +455,7 @@ def run_agent(  # noqa: PLR0913
             step_timeout=step_timeout,
             context_limit=context_limit,
             context_used=context_used,
-            pending_tool_tokens=pending_tool_tokens,
             sleep=sleep,
+            last_failed_at=last_compaction_failed_at,
+            step=step,
         )

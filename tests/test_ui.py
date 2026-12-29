@@ -19,6 +19,7 @@ from coding_harness.ui import (
     ElapsedSecondsColumn,
     ReasoningDisplay,
     cap_lines,
+    compaction_panel,
     diff_renderable,
     elapsed_spinner,
     error_panel,
@@ -772,3 +773,15 @@ def test_execute_tool_result_is_not_capped_for_the_model(tmp_path: Path) -> None
     )
     result = execute_tool("read_file", {"path": str(path)})
     assert len(result.splitlines()) == 60
+
+
+def test_compaction_panel_is_blue() -> None:
+    panel = compaction_panel("Original prompt:\n\nx\n\nCompaction summary:\n\ny")
+    assert panel.border_style == "blue"
+    assert isinstance(panel.renderable, Text)
+    assert panel.renderable.style == "bold blue"
+    assert panel.title == "Context compaction"
+    assert compaction_panel("x", title="Custom").title == "Custom"
+    console, stream = _console()
+    console.print(panel)
+    assert "Original prompt" in stream.getvalue()

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_TOOL_LINES",
     "cap_lines",
+    "compaction_panel",
     "diff_renderable",
     "error_panel",
     "format_context_usage",
@@ -177,6 +178,21 @@ def warning_panel(text: str, *, title: str = "Tool output truncated") -> Panel:
         Text(text, style="bold yellow"),
         title=title,
         border_style="yellow",
+    )
+
+
+def compaction_panel(text: str, *, title: str = "Context compaction") -> Panel:
+    """Return a blue panel showing the result of a compaction.
+
+    The panel carries the original prompt plus the new summary, so
+    the result of the compaction is obvious to the user. Blue is
+    distinct from the white tool panels, violet assistant messages,
+    orange reasoning, red interventions and yellow warnings.
+    """
+    return Panel(
+        Text(text, style="bold blue"),
+        title=title,
+        border_style="blue",
     )
 
 

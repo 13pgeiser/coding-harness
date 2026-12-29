@@ -2198,12 +2198,13 @@ def test_run_agent_compacts_when_usage_high(
             _final_stream("done"),
         ],
     )
+    stream = StringIO()
     run_agent(
         client,
         "test-model",
         "task",
         step_timeout=0,
-        console=make_console(file=StringIO(), width=80),
+        console=make_console(file=stream, width=200),
         context_limit=1000,
         session=session,
     )
@@ -2218,14 +2219,26 @@ def test_run_agent_compacts_when_usage_high(
         for index, call in enumerate(client.completions.calls)
         if index != 3
     )
-    # The session recorded the summary and a compaction marker.
+    # The session file was rewritten from the compacted history:
+    # prefix + summary + recent, plus one compaction marker.
     types = [event["type"] for event in session.events]
     assert types.count("compaction") == 1
-    assert any(
-        event["type"] == "system"
-        and "[Context compaction summary]" in str(event["payload"].get("content"))
-        for event in session.events
+    assert types[0] == "system"  # protected system prompt first
+    assert types[1] == "user"  # original prompt
+    assert types[2] == "system"  # the summary message
+    assert "[Context compaction summary]" in str(
+        session.events[2]["payload"]["content"]
     )
+    assert "the goal" in str(session.events[2]["payload"]["content"])
+    # The compacted history (6 messages) plus the compaction marker,
+    # then the final step's assistant + tool events appended after it.
+    assert len(types) == 9
+    # The blue panel shows the original prompt and the summary.
+    output = stream.getvalue()
+    assert "Context compacted" in output
+    assert "Original prompt:" in output
+    assert "Compaction summary:" in output
+    assert "the goal" in output
     # The final step saw the compacted history (prefix + summary kept).
     final_messages = client.completions.calls[-1]["messages"]
     contents = [cast("dict[str, Any]", m).get("content") for m in final_messages]
@@ -2297,7 +2310,6 @@ def test_maybe_compact_noop_without_middle() -> None:
         step_timeout=0,
         context_limit=1000,
         context_used=999,
-        pending_tool_tokens=[],
         sleep=time.sleep,
     )
     assert len(messages) == 2
@@ -2327,7 +2339,6 @@ def test_maybe_compact_failure_keeps_history(tmp_path: Path) -> None:
         step_timeout=0,
         context_limit=1000,
         context_used=999,
-        pending_tool_tokens=[5],
         sleep=lambda _s: None,
     )
     assert len(messages) == 7
@@ -2337,15 +2348,21 @@ def test_maybe_compact_failure_keeps_history(tmp_path: Path) -> None:
 
 
 def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> None:
-    # After a first compaction the session holds a summary; the next
-    # compaction request must carry it and only the new events.
+    # After a first compaction the live history holds a summary
+    # message; the next compaction request must carry it as the
+    # previous summary and summarise only the turns since it.
     session = SessionStore(tmp_path / "s.jsonl")
-    session.record_compaction("previous summary", compacted_count=2)
-    session.append("user", "new turn")
     client = FakeChatClient([[_chunk(content="merged summary")]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast(
+            "ChatCompletionMessageParam",
+            {
+                "role": "system",
+                "content": "[Context compaction summary]\n\nprevious summary",
+            },
+        ),
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
@@ -2364,18 +2381,24 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
         step_timeout=0,
         context_limit=1000,
         context_used=999,
-        pending_tool_tokens=[],
         sleep=time.sleep,
     )
     request = client.completions.calls[0]["messages"]
     assert len(request) == 3
     assert "previous summary" in cast("str", request[1]["content"])
-    assert "[user] new turn" in cast("str", request[2]["content"])
+    # Only the middle turns are summarised; the recent 4 are kept.
+    assert "[user] u2" in cast("str", request[2]["content"])
+    assert "[Context compaction summary]" not in cast("str", request[2]["content"])
+    # Middle (5) replaced by one summary; recent 4 kept.
     assert len(messages) == 7
+    assert "[Context compaction summary]" in cast("str", messages[2]["content"])
+    assert "merged summary" in cast("str", messages[2]["content"])
+    # The session was rewritten from the compacted history.
     assert session.events[-1]["type"] == "compaction"
     assert cast("dict[str, Any]", session.events[-1]["payload"])["summary"] == (
         "merged summary"
     )
+    assert len(session.events) == 8
 
 
 def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
@@ -2401,13 +2424,12 @@ def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
         step_timeout=0,
         context_limit=1000,
         context_used=999,
-        pending_tool_tokens=[],
         sleep=time.sleep,
     )
     assert len(messages) == 9
 
 
-def test_maybe_compact_without_session_uses_no_events() -> None:
+def test_maybe_compact_without_session_uses_live_history() -> None:
     client = FakeChatClient([[_chunk(content="summary")]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
@@ -2420,7 +2442,6 @@ def test_maybe_compact_without_session_uses_no_events() -> None:
         cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
         cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
     ]
-    pending: list[int] = [7]
     console = make_console(file=StringIO(), width=80)
     _maybe_compact(
         console,
@@ -2431,14 +2452,15 @@ def test_maybe_compact_without_session_uses_no_events() -> None:
         step_timeout=1800.0,
         context_limit=1000,
         context_used=999,
-        pending_tool_tokens=pending,
         sleep=time.sleep,
     )
     # Middle (5 messages) replaced by one summary; recent 4 kept.
     assert len(messages) == 7
     assert messages[2]["role"] == "system"
     assert "[Context compaction summary]" in cast("str", messages[2]["content"])
-    assert pending == []
+    # The summarisation input was the live middle slice only.
+    request = client.completions.calls[0]["messages"]
+    assert "[assistant] a1" in cast("str", request[-1]["content"])
     assert client.completions.calls[0]["timeout"] == 1800.0
 
 
@@ -2599,3 +2621,122 @@ def test_main_session_parameter_overrides_argument(
         == 0
     )
     assert agent_calls[0]["session"].path == via_param
+
+
+def test_maybe_compact_unfittable_never_sends(tmp_path: Path) -> None:
+    # The request cannot fit even after dropping every turn: no call
+    # is made and the history is left untouched.
+    client = FakeChatClient([[_chunk(content="summary")]])
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+    ]
+    console = make_console(file=StringIO(), width=80)
+    result = _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        SessionStore(tmp_path / "s.jsonl"),
+        step_timeout=0,
+        context_limit=10,
+        context_used=9,
+        sleep=time.sleep,
+        step=3,
+    )
+    assert result == 3
+    assert client.completions.calls == []
+    assert len(messages) == 7
+    assert "Compaction failed" in cast("StringIO", console.file).getvalue()
+
+
+def test_maybe_compact_failure_backs_off(tmp_path: Path) -> None:
+    # A failure records the step; the next call at the same step is a
+    # no-op (no request), the following step retries.
+    client = FakeChatClient(
+        [ValueError("proxy down"), ValueError("proxy down")],
+        supports_streaming=False,
+    )
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+    ]
+    console = make_console(file=StringIO(), width=80)
+    kwargs: dict[str, Any] = {
+        "console": console,
+        "client": client,
+        "model": "test-model",
+        "messages": messages,
+        "session": SessionStore(tmp_path / "s.jsonl"),
+        "step_timeout": 0,
+        "context_limit": 1000,
+        "context_used": 999,
+        "sleep": lambda _s: None,
+    }
+    first = _maybe_compact(**kwargs, step=1)
+    assert first == 1
+    calls_after_first = len(client.completions.calls)
+    # Same step: backed off, no new request.
+    assert _maybe_compact(**kwargs, last_failed_at=first, step=1) == 1
+    assert len(client.completions.calls) == calls_after_first
+    # Next step: retries (and fails again).
+    assert _maybe_compact(**kwargs, last_failed_at=first, step=2) == 2
+    assert len(client.completions.calls) > calls_after_first
+
+
+def test_run_agent_guard_prune_syncs_session_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Guard pruning rewrites the session log from the live history."""
+    _patch_execute_tool(
+        monkeypatch,
+        result="STDOUT:\n\nSTDERR:\nValueError: bad 42\n",
+    )
+    session = SessionStore(tmp_path / "s.jsonl")
+    commands = ["pytest", "python3 test_app.py", "make test", "python -m pytest tests/"]
+    client = FakeChatClient(
+        [_shell_stream(str(i + 1), command) for i, command in enumerate(commands)]
+        + [[_chunk(content="Tried a different approach.")]],
+    )
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=make_console(file=StringIO(), width=80),
+        session=session,
+    )
+    tool_payloads = [
+        event["payload"] for event in session.events if event["type"] == "tool"
+    ]
+    assert len(tool_payloads) == 4
+    assert tool_payloads[0]["content"].startswith("STDOUT:")
+    assert (
+        tool_payloads[1:].count(
+            {
+                "tool_call_id": "2",
+                "role": "tool",
+                "content": "[pruned: repeated tool result omitted]",
+            }
+        )
+        == 1
+    )
+    assert (
+        sum(
+            1
+            for payload in tool_payloads
+            if payload["content"] == "[pruned: repeated tool result omitted]"
+        )
+        == 3
+    )

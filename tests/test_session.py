@@ -163,3 +163,75 @@ def test_replay_events_skips_compaction_markers() -> None:
 
 def test_replay_events_empty() -> None:
     assert replay_events([]) == []
+
+
+def test_rewrite_replaces_log_with_messages(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s.jsonl")
+    store.append("user", "old")
+    store.rewrite(
+        [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "goal"},
+            {"role": "system", "content": "[Context compaction summary]\n\ns"},
+        ]
+    )
+    assert store.events == [
+        {"type": "system", "payload": {"role": "system", "content": ""}},
+        {"type": "user", "payload": {"role": "user", "content": "goal"}},
+        {
+            "type": "system",
+            "payload": {
+                "role": "system",
+                "content": "[Context compaction summary]\n\ns",
+            },
+        },
+    ]
+    # The file on disk matches the in-memory log.
+    assert [
+        json.loads(line)["type"]
+        for line in (tmp_path / "s.jsonl").read_text().splitlines()
+    ] == [
+        "system",
+        "user",
+        "system",
+    ]
+
+
+def test_rewrite_copies_messages(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s.jsonl")
+    messages = [{"role": "tool", "tool_call_id": "1", "content": "full"}]
+    store.rewrite(messages)
+    messages[0]["content"] = "mutated"
+    assert store.events[0]["payload"]["content"] == "full"
+
+
+def test_record_message_copies_message(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s.jsonl")
+    message = {"role": "tool", "tool_call_id": "1", "content": "full"}
+    store.record_message(message)
+    message["content"] = "[pruned: repeated tool result omitted]"
+    assert store.events[0]["payload"]["content"] == "full"
+
+
+def test_sync_pruned_rewrites_from_live_messages(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s.jsonl")
+    store.record_message({"role": "tool", "tool_call_id": "1", "content": "first"})
+    store.record_message({"role": "tool", "tool_call_id": "2", "content": "second"})
+    live = [
+        {"role": "tool", "tool_call_id": "1", "content": "first"},
+        {
+            "role": "tool",
+            "tool_call_id": "2",
+            "content": "[pruned: repeated tool result omitted]",
+        },
+    ]
+    store.sync_pruned(live)
+    assert [e["payload"]["content"] for e in store.events] == [
+        "first",
+        "[pruned: repeated tool result omitted]",
+    ]
+    # A resumed replay sees the pruned history, not the full results.
+    assert [m["content"] for m in replay_events(store.events)] == [
+        "first",
+        "[pruned: repeated tool result omitted]",
+    ]

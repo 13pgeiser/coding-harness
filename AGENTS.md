@@ -30,8 +30,11 @@ Minimal coding harness.
   as ordinary BPE text via `disallowed_special=()` — never raising and
   never collapsing them to a single special token — and degrades to
   the character estimate if encoding fails, so `count_tokens` /
-  `truncate_tool_output` (and `compaction.tool_result_tokens`, which
-  wraps it) never raise on arbitrary tool output. The `cl100k_base`
+  `truncate_tool_output` never raise on arbitrary tool output.
+  tiktoken is used *only* for this tool-output cap: compaction
+  triggers purely on the proxy-reported usage (the proxy is the
+  reference for context size and limits) and fits its request with
+  a character-based budget. The `cl100k_base`
   BPE table is normally downloaded on first use; in the frozen
   executable it is bundled inside the single file (`coding_harness.spec`
   fetches and SHA-256-verifies it at build time) and
@@ -88,7 +91,10 @@ Minimal coding harness.
   signature 4 times in a row is flagged). Detections are shown to
   the user in a red `guard_panel` box and fed back as a `system`
   message; on error/oscillation detections, repetitive tool results
-  are pruned from the history (`prune_messages`, keeping the first).
+  are pruned from the history (`prune_messages`, keeping the first)
+  and the session log is rewritten from the pruned history
+  (`SessionStore.sync_pruned`) so the pruned results are gone from
+  the session file too.
 - The Rich terminal UI (rendering only; it never changes what a
   tool returns to the model) is split into `coding_harness/ui_panels.py`
   (panels, formatting, diffs), `coding_harness/ui_reasoning.py`
@@ -115,27 +121,45 @@ Minimal coding harness.
   at `MAX_TOOL_LINES=50` lines (`0` disables capping) with a
   hidden-line count; a result truncated by `MAX_TOOL_TOKENS` is
   flagged with a yellow `warning_panel` for the user (the model
-  sees the notice inside the result). Outside Docker, `main()` shows a warning banner
+  sees the notice inside the result). A successful compaction is
+  shown in a blue `compaction_panel` carrying the original prompt
+  plus the new summary, so the compaction result is obvious to the
+  user. Outside Docker, `main()` shows a warning banner
   held for 2 seconds before continuing.
 - `coding_harness/compaction.py` contains client-side context
-  compaction: when the proxy-reported usage (plus the tiktoken
-  estimate of tool output since the last report) reaches 80% of the
+  compaction: when the proxy-reported usage reaches 80% of the
   context limit (`COMPACTION_RATIO`) or leaves fewer than 24000
   tokens (`COMPACTION_MIN_REMAINING`), the middle of the history is
   summarised by a separate stateless completion (no tools, long
-  timeout) built from the session event log since the last
-  compaction, and replaced by a single summary message. The system
-  prompt and initial goal are protected and the most recent 4
-  messages are kept verbatim; the recent slice is enlarged so a
-  tool-call pair is never split (`adjust_boundary`). A failed
-  summarisation leaves the history untouched.
+  timeout, no reasoning effort) and replaced by a single summary
+  message. The summarisation input is built from the **live** middle
+  slice only (`render_messages`: role + content + compact tool calls,
+  no JSON envelope), never from the session event log, which may hold
+  guard-pruned tool results; the previous summary is read from the
+  live history (`previous_summary_from`) and merged by the model. The
+  request is fitted into the context limit with a character-based
+  budget reserving `COMPACTION_OUTPUT_RESERVE` tokens for the output
+  (`fit_compaction_request`, dropping the oldest turns first); an
+  un-fittable request is never sent. The system prompt and initial
+  goal are protected and the most recent 4 messages are kept
+  verbatim; the recent slice is enlarged so a tool-call pair is never
+  split (`adjust_boundary`). On success the session file is cleared
+  and rewritten from the new history (prefix + summary + recent
+  messages, `SessionStore.rewrite`) and the original prompt plus the
+  summary are shown in a blue `compaction_panel`; a failed
+  summarisation leaves the history untouched and backs off until the
+  next step.
 - `coding_harness/session.py` contains the resumable session log:
   `SessionStore` appends every exchange as one JSON object per line
-  (JSONL) with atomic rewrites; `main()` asks whether to resume an
-  existing file (replaying it via `replay_events`) and deletes the
-  file on clean exit, so a crash or Ctrl-C leaves it behind for the
-  next start. `--session`/`--session-file` selects the path
-  (default `session.jsonl`).
+  (JSONL) with atomic rewrites, storing messages as copies; `main()`
+  asks whether to resume an existing file (replaying it via
+  `replay_events`) and deletes the file on clean exit, so a crash or
+  Ctrl-C leaves it behind for the next start. The log mirrors the
+  live history: a guard prune rewrites it from the pruned list
+  (`sync_pruned`) and a compaction rewrites it from the compacted
+  history (`rewrite`), so a resume never resurrects pruned or
+  compacted-away content. `--session`/`--session-file` selects the
+  path (default `session.jsonl`).
 - `tests/` contains the pytest suite for the package (fakes, no network):
   `tests/test_tool.py` covers the tool submodules, `tests/test_main.py`
   covers the harness core, `tests/test_ui.py` covers the UI
