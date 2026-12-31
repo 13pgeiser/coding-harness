@@ -54,6 +54,7 @@ from coding_harness.config import (
 from coding_harness.dispatch import execute_tool
 from coding_harness.main import (
     DEFAULT_REASONING_EFFORT,
+    INIT_PROMPT,
     REASONING_EFFORTS,
     main,
     tools,
@@ -486,11 +487,31 @@ def test_parse_args_defaults() -> None:
     assert args.step_timeout == DEFAULT_STEP_TIMEOUT == 3600.0
     assert args.reasoning_effort == "high"
     assert args.prompt is None
+    assert args.init is False
 
 
 def test_parse_args_prompt() -> None:
     assert parse_args(["--prompt", "Do the thing."]).prompt == "Do the thing."
     assert parse_args(["--prompt", ""]).prompt == ""
+
+
+def test_parse_args_init() -> None:
+    args = parse_args(["--init"])
+    assert args.init is True
+    assert args.prompt is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--init", "--prompt", "Do the thing."],
+        ["--prompt", "Do the thing.", "--init"],
+    ],
+)
+def test_parse_args_init_and_prompt_conflict_exits_two(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(argv)
+    assert excinfo.value.code == 2
 
 
 def test_parse_args_step_timeout() -> None:
@@ -2155,10 +2176,40 @@ def test_main_prompt_wins_over_existing_task_md(
     assert "Implement TASK.md if it exists." not in prompt
 
 
-def test_main_without_prompt_or_task_md_errors_red(
+def test_main_init_without_task_md(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Neither --prompt nor TASK.md: red error, exit 1, no client/agent."""
+    """--init needs no TASK.md: INIT_PROMPT is the final line."""
+    monkeypatch.chdir(tmp_path)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main(["--init"]) == 0
+    assert created == [{"base_url": DEFAULT_BASE_URL, "api_key": "ignored-locally"}]
+    assert len(agent_calls) == 1
+    prompt = agent_calls[0]["task"]
+    assert "Read AGENTS.md if it exists." in prompt
+    assert prompt.endswith("Read AGENTS.md if it exists.\n" + INIT_PROMPT + "\n")
+    assert "Implement TASK.md if it exists." not in prompt
+
+
+def test_main_init_wins_over_existing_task_md(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--init suppresses the TASK.md instruction even if TASK.md exists."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").write_text("Implement the feature.\n", encoding="utf-8")
+    _, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    assert main(["--init"]) == 0
+    prompt = agent_calls[0]["task"]
+    assert prompt.endswith(INIT_PROMPT + "\n")
+    assert "Implement TASK.md if it exists." not in prompt
+
+
+def test_main_without_prompt_init_or_task_md_errors_red(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No --prompt/--init/TASK.md: red error, exit 1, no client/agent."""
     monkeypatch.chdir(tmp_path)
     stream = StringIO()
     console = make_console(file=stream, force_terminal=True, width=80)
@@ -2169,11 +2220,13 @@ def test_main_without_prompt_or_task_md_errors_red(
     assert agent_calls == []
     output = stream.getvalue()
     assert "Error" in output
-    assert "No task given: pass --prompt or create a TASK.md file" in output
+    assert (
+        "No task given: pass --prompt, use --init, or create a TASK.md file" in output
+    )
     assert "\x1b[31m" in output  # red
 
 
-def test_main_without_prompt_or_task_md_uses_default_console(
+def test_main_without_prompt_init_or_task_md_uses_default_console(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The early error also fires with the default (console=None) path."""
@@ -2184,6 +2237,20 @@ def test_main_without_prompt_or_task_md_uses_default_console(
     assert created == []
     assert agent_calls == []
     assert "No task given" in capsys.readouterr().out
+
+
+def test_main_init_and_prompt_conflict_exits_two(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--init combined with --prompt is rejected before any client work."""
+    monkeypatch.chdir(tmp_path)
+    created, agent_calls = _main_prompt_helpers(monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--init", "--prompt", "Do the thing."])
+    assert excinfo.value.code == 2
+    assert created == []
+    assert agent_calls == []
 
 
 def test_main_task_md_directory_is_not_a_task(

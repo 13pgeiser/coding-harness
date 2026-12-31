@@ -1,10 +1,12 @@
 """Command-line entry point: parse args, build the prompt, start the loop.
 
-The task source is decided before any client/model work: an explicit
-``--prompt`` wins (and suppresses the ``TASK.md`` instruction, even if
-``TASK.md`` exists); without it a ``TASK.md`` file in the current
-directory selects the default task; with neither the harness prints a
-red error panel and returns 1 before contacting the proxy.
+The task source is decided before any client/model work: ``--init``
+wins (asking the model to create or update ``AGENTS.md``; it cannot be
+combined with ``--prompt`` and suppresses the ``TASK.md`` instruction,
+even if ``TASK.md`` exists), then an explicit ``--prompt`` wins over
+``TASK.md`` as well; without either, a ``TASK.md`` file in the current
+directory selects the default task; with none of the three the harness
+prints a red error panel and returns 1 before contacting the proxy.
 """
 
 from __future__ import annotations
@@ -19,9 +21,11 @@ from openai import OpenAI
 from .agent import run_agent
 from .client import resolve_context_limit, resolve_model
 from .config import (
+    AGENTS_MD_FILE,
     DEFAULT_BASE_URL,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_STEP_TIMEOUT,
+    INIT_PROMPT,
     REASONING_EFFORTS,
     TASK_MD_FILE,
 )
@@ -76,15 +80,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Reasoning effort sent as ``reasoning_effort`` with every "
         f"agent request (default: {DEFAULT_REASONING_EFFORT}).",
     )
-    parser.add_argument(
+    task_group = parser.add_mutually_exclusive_group()
+    task_group.add_argument(
         "--prompt",
         dest="prompt",
         default=None,
         help="Task prompt to run. If given, it is used as the task and "
         "the 'Implement TASK.md if it exists.' instruction is not "
-        "added. Without --prompt, a TASK.md file in the current "
-        "directory selects that default task; with neither, the "
-        "harness stops with an error.",
+        "added. Without --prompt or --init, a TASK.md file in the "
+        "current directory selects that default task; with neither, "
+        "the harness stops with an error.",
+    )
+    task_group.add_argument(
+        "--init",
+        action="store_true",
+        dest="init",
+        default=False,
+        help="Ask the model to create or update AGENTS.md in the "
+        "current directory. Cannot be combined with --prompt, and "
+        "suppresses the 'Implement TASK.md if it exists.' "
+        "instruction even if TASK.md exists.",
     )
     parser.add_argument(
         "--session",
@@ -129,10 +144,13 @@ def main(
 ) -> int:
     """Run the harness: resolve the model and start the agent loop.
 
-    The task comes from ``--prompt`` when given (appended to the
+    The task comes from ``--init`` when given (``INIT_PROMPT`` appended
+    to the system prompt, asking the model to create or update
+    ``AGENTS.md``), else from ``--prompt`` when given (appended to the
     system prompt, replacing the default task); otherwise a
     ``TASK.md`` file in the current directory appends ``Implement
-    TASK.md if it exists.`` to the system prompt. With neither, the
+    TASK.md if it exists.`` to the system prompt. ``--init`` and
+    ``--prompt`` are mutually exclusive; with none of the three, the
     harness prints a red error panel and returns 1 before contacting
     the proxy.
 
@@ -146,16 +164,17 @@ def main(
     args = parse_args(argv)
     if console is None:
         console = make_console()
-    # The task source is decided before any client/model work: an
-    # explicit --prompt wins (and suppresses the TASK.md instruction,
-    # even if TASK.md exists); otherwise a TASK.md file in the current
-    # directory selects the default task; with neither the run stops
+    # The task source is decided before any client/model work:
+    # --init wins (and suppresses the TASK.md instruction, even if
+    # TASK.md exists), then an explicit --prompt wins over TASK.md
+    # as well; otherwise a TASK.md file in the current directory
+    # selects the default task; with none of the three the run stops
     # with a red error instead of starting with no task.
-    if args.prompt is None and not Path(TASK_MD_FILE).is_file():
+    if not args.init and args.prompt is None and not Path(TASK_MD_FILE).is_file():
         console.print(
             error_panel(
-                "No task given: pass --prompt or create a TASK.md file "
-                "in the current directory.",
+                "No task given: pass --prompt, use --init, or create "
+                "a TASK.md file in the current directory.",
             ),
         )
         return 1
@@ -184,8 +203,12 @@ def main(
         "code are still reported, so keep commands bounded and prefer "
         "non-interactive, terminating commands.\n"
     )
-    prompt += "Read AGENTS.md if it exists.\n"
-    if args.prompt is None:
+    prompt += f"Read {AGENTS_MD_FILE} if it exists.\n"
+    if args.init:
+        # --init replaces the default task: ask the model to create
+        # or update AGENTS.md, even if TASK.md exists.
+        prompt += INIT_PROMPT + "\n"
+    elif args.prompt is None:
         # Checked above: TASK.md exists in the current directory.
         prompt += "Implement TASK.md if it exists.\n"
     else:

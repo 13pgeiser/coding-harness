@@ -56,12 +56,15 @@ Minimal coding harness.
   `coding_harness.main` absolutely. `main()` lists the tools in its
   prompt right after the current-directory line, and
   also informs the model of the `run_shell` timeout. The task source
-  is decided before any client/model work: an explicit `--prompt` is
-  appended verbatim (as its own final line) to the system prompt and
-  suppresses the `Implement TASK.md if it exists.` instruction, even
-  if `TASK.md` exists; without `--prompt`, a `TASK.md` file in the
-  current directory (`TASK_MD_FILE`, checked with `Path.is_file()`)
-  appends that instruction; with neither, `main()` prints a red
+  is decided before any client/model work: `--init` wins, appending
+  `INIT_PROMPT` (create or update `AGENTS.md`) as the final line and
+  suppressing the `Implement TASK.md if it exists.` instruction, even
+  if `TASK.md` exists; it is mutually exclusive with `--prompt`
+  (argparse exits 2). An explicit `--prompt` is likewise appended
+  verbatim (as its own final line) and suppresses the `TASK.md`
+  instruction; without either, a `TASK.md` file in the current
+  directory (`TASK_MD_FILE`, checked with `Path.is_file()`) appends
+  that instruction; with none of the three, `main()` prints a red
   `error_panel` and returns 1. The agent loop
   is unbounded (no step cap); each step is bounded by
   `--step-timeout` (default 3600s; `0` disables it), enforced by
@@ -236,7 +239,7 @@ Runtime dependencies are in `requirements.txt`; dev-only dependencies
 
 ## Command line parameters
 
-Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--reasoning-effort LEVEL] [--prompt TEXT] [--session PATH]"`
+Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS] [--reasoning-effort LEVEL] [--prompt TEXT | --init] [--session PATH]"`
 
 - `--base-url` (alias `--base_url`): base URL of the OpenAI-compatible
   proxy. Default: `http://localhost:9931/v1`.
@@ -251,10 +254,16 @@ Usage: `make run ARGS="[--base-url URL] [--model MODEL] [--step-timeout SECONDS]
 - `--prompt`: task prompt to run, appended verbatim to the system
   prompt. Default: `None`. When given it replaces the default task:
   the `Implement TASK.md if it exists.` instruction is not added,
-  even if `TASK.md` exists. Without `--prompt`, a `TASK.md` file in
-  the current directory selects that default task; with neither, the
-  harness stops with a red error message (exit 1) before contacting
-  the proxy.
+  even if `TASK.md` exists. Without `--prompt` or `--init`, a
+  `TASK.md` file in the current directory selects that default task;
+  with none of the three, the harness stops with a red error message
+  (exit 1) before contacting the proxy.
+- `--init` (flag): ask the model to create or update `AGENTS.md` in
+  the current directory (`INIT_PROMPT` in `config.py`, appended as
+  the final line of the system prompt). Cannot be combined with
+  `--prompt` (exit 2); has priority over `TASK.md` like `--prompt`:
+  the `Implement TASK.md if it exists.` instruction is not added,
+  even if `TASK.md` exists.
 - `--session` (alias `--session-file`): session event log to resume
   from / record into. Default: `session.jsonl` in the current
   directory. If the file already exists the user is asked whether to

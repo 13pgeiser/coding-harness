@@ -22,9 +22,11 @@ from .compaction import (
     KEEP_RECENT_MESSAGES,
 )
 from .config import (
+    AGENTS_MD_FILE,
     DEFAULT_BASE_URL,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_STEP_TIMEOUT,
+    INIT_PROMPT,
     REASONING_EFFORTS,
     RETRY_DELAYS,
     TASK_MD_FILE,
@@ -37,12 +39,14 @@ from .tool_defs import tool_names, tools
 from .ui_panels import MAX_TOOL_LINES
 
 __all__ = [
+    "AGENTS_MD_FILE",
     "COMPACTION_MIN_REMAINING",
     "COMPACTION_RATIO",
     "DEFAULT_BASE_URL",
     "DEFAULT_REASONING_EFFORT",
     "DEFAULT_SESSION_FILE",
     "DEFAULT_STEP_TIMEOUT",
+    "INIT_PROMPT",
     "KEEP_RECENT_MESSAGES",
     "MAX_TOOL_LINES",
     "REASONING_EFFORTS",

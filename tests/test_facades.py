@@ -13,7 +13,12 @@ from coding_harness import ui as ui_module
 from coding_harness.agent import run_agent
 from coding_harness.cli import main, parse_args
 from coding_harness.client import resolve_context_limit, resolve_model
-from coding_harness.config import DEFAULT_BASE_URL, RETRY_DELAYS
+from coding_harness.config import (
+    AGENTS_MD_FILE,
+    DEFAULT_BASE_URL,
+    INIT_PROMPT,
+    RETRY_DELAYS,
+)
 from coding_harness.dispatch import execute_tool
 from coding_harness.files import edit_file, read_file, write_file
 from coding_harness.shell import run_shell
@@ -32,6 +37,8 @@ def test_main_facade_reexports() -> None:
     assert main_module.resolve_context_limit is resolve_context_limit
     assert main_module.DEFAULT_BASE_URL == DEFAULT_BASE_URL
     assert main_module.RETRY_DELAYS == RETRY_DELAYS
+    assert main_module.AGENTS_MD_FILE == AGENTS_MD_FILE == "AGENTS.md"
+    assert main_module.INIT_PROMPT == INIT_PROMPT
     assert main_module.tools is tools
     assert main_module.execute_tool is execute_tool
 

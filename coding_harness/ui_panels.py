@@ -157,8 +157,9 @@ def error_panel(text: str, *, title: str = "Error") -> Panel:
     """Return a red panel for a fatal error shown before the run starts.
 
     Like :func:`guard_panel`, it uses the red border and bold-red text
-    so a fatal problem (e.g. no ``--prompt`` and no ``TASK.md``) is
-    evident to the user instead of blending into normal output.
+    so a fatal problem (e.g. no ``--prompt``, no ``--init`` and no
+    ``TASK.md``) is evident to the user instead of blending into
+    normal output.
     """
     return Panel(
         Text(text, style="bold red"),
