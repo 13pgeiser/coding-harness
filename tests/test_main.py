@@ -32,7 +32,12 @@ from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
 from coding_harness import tool as tool_module
-from coding_harness.agent import _execute_tool_calls, _maybe_compact, run_agent
+from coding_harness.agent import (
+    _execute_tool_calls,
+    _maybe_compact,
+    _sanitize_assistant_message,
+    run_agent,
+)
 from coding_harness.cli import _prompt_resume, parse_args
 from coding_harness.client import (
     _context_length_from_entry,
@@ -58,6 +63,7 @@ from coding_harness.session import SessionStore
 from coding_harness.streaming import (
     _accumulate_tool_call,
     _consume_stream,
+    _handle_completion,
     _ToolCall,
 )
 from coding_harness.timeouts import StepTimeoutError, run_with_timeout
@@ -1045,6 +1051,38 @@ def test_run_agent_invalid_json_tool_arguments_feed_back_error(
     assert "JSON" in tool_message["content"]
 
 
+def test_run_agent_huge_invalid_arguments_are_truncated() -> None:
+    # A truncated 155k-character write_file body must not be echoed
+    # back verbatim: the error fed to the model is capped like any
+    # other tool result, while the assistant message is sanitised.
+    monkeypatch_client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    tool_calls=[
+                        _delta_tool_call(
+                            0,
+                            call_id="huge-1",
+                            name="write_file",
+                            arguments='{"path": "/tmp/x", "content": "' + "y" * 100000,
+                        ),
+                    ],
+                ),
+            ],
+            [_chunk(content="done")],
+        ],
+    )
+    run_agent(monkeypatch_client, "test-model", "task")
+    sent = monkeypatch_client.completions.calls[1]["messages"]
+    assert sent[-1]["content"].startswith(
+        "Error executing write_file: invalid tool-call arguments"
+    )
+    assert len(sent[-1]["content"]) < 100000
+    assert "truncated" in sent[-1]["content"]
+    stored = sent[2]["tool_calls"][0]["function"]["arguments"]
+    assert len(stored) < 1000
+
+
 def test_run_agent_non_dict_json_tool_arguments_are_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1833,6 +1871,51 @@ def test_run_agent_fallback_skips_custom_tool_calls(
     assert len([c for c in client.completions.calls if not c["stream"]]) == 2
 
 
+def test_handle_completion_rebuilds_message_from_parsed_parts() -> None:
+    # The stored assistant message is rebuilt from the parsed
+    # tool calls (not a raw model_dump), so a custom tool call
+    # never echoes a ``custom`` payload back to the proxy and
+    # function calls always carry string arguments.
+    console = make_console(file=StringIO(), width=80)
+    _content, calls, message, _usage = _handle_completion(
+        console, _completion(tool_calls=[_custom_tool_call()])
+    )
+    assert calls[0].type == "custom"
+    assert message == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "custom-1",
+                "type": "custom",
+                "function": {"name": None, "arguments": ""},
+            }
+        ],
+    }
+    _content, _calls, message, _usage = _handle_completion(
+        console,
+        _completion(
+            content="working",
+            tool_calls=[_function_tool_call("run_shell", {"command": "x"}, "7")],
+        ),
+    )
+    assert message == {
+        "role": "assistant",
+        "content": "working",
+        "tool_calls": [
+            {
+                "id": "7",
+                "type": "function",
+                "function": {"name": "run_shell", "arguments": '{"command": "x"}'},
+            }
+        ],
+    }
+    _content, _calls, message, _usage = _handle_completion(
+        console, _completion(content="done")
+    )
+    assert message == {"role": "assistant", "content": "done"}
+
+
 def test_run_agent_fallback_empty_tool_calls(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -2150,6 +2233,26 @@ def _final_stream(content: str, *, usage: int | None = None) -> list[Any]:
     return chunks
 
 
+def _valid_summary() -> str:
+    """A summary carrying all five required sections (see is_valid_summary)."""
+    return (
+        "## Primary Goal\n"
+        "the goal\n"
+        "\n"
+        "## Constraints & Preferences\n"
+        "- Use X.\n"
+        "\n"
+        "## Completed Actions & Decisions\n"
+        "- Did a thing.\n"
+        "\n"
+        "## Current State & Artifacts\n"
+        "- State is known.\n"
+        "\n"
+        "## Unresolved Issues & Next Steps\n"
+        "- Do the next thing."
+    )
+
+
 def _compact_stream(summary: str) -> list[Any]:
     """A streamed summary response for the stateless compaction call."""
     return [_chunk(content=summary)]
@@ -2191,10 +2294,10 @@ def test_run_agent_compacts_when_usage_high(
     session = SessionStore(tmp_path / "s.jsonl")
     client = FakeChatClient(
         [
-            _tool_call_stream("c1", "echo 1", usage=800),
-            _tool_call_stream("c2", "echo 2", usage=800),
-            _tool_call_stream("c3", "echo 3", usage=800),
-            _compact_stream("## Primary Goal\nthe goal"),
+            _tool_call_stream("c1", "echo 1", usage=16000),
+            _tool_call_stream("c2", "echo 2", usage=16000),
+            _tool_call_stream("c3", "echo 3", usage=16000),
+            _compact_stream(_valid_summary()),
             _final_stream("done"),
         ],
     )
@@ -2205,7 +2308,7 @@ def test_run_agent_compacts_when_usage_high(
         "task",
         step_timeout=0,
         console=make_console(file=stream, width=200),
-        context_limit=1000,
+        context_limit=20000,
         session=session,
     )
     # The compaction request was stateless: no tools, no reasoning effort.
@@ -2308,8 +2411,8 @@ def test_maybe_compact_noop_without_middle() -> None:
         messages,
         None,
         step_timeout=0,
-        context_limit=1000,
-        context_used=999,
+        context_limit=20000,
+        context_used=19999,
         sleep=time.sleep,
     )
     assert len(messages) == 2
@@ -2337,8 +2440,8 @@ def test_maybe_compact_failure_keeps_history(tmp_path: Path) -> None:
         messages,
         session,
         step_timeout=0,
-        context_limit=1000,
-        context_used=999,
+        context_limit=20000,
+        context_used=19999,
         sleep=lambda _s: None,
     )
     assert len(messages) == 7
@@ -2352,7 +2455,7 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
     # message; the next compaction request must carry it as the
     # previous summary and summarise only the turns since it.
     session = SessionStore(tmp_path / "s.jsonl")
-    client = FakeChatClient([[_chunk(content="merged summary")]])
+    client = FakeChatClient([[_chunk(content=_valid_summary())]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
@@ -2379,8 +2482,8 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
         messages,
         session,
         step_timeout=0,
-        context_limit=1000,
-        context_used=999,
+        context_limit=20000,
+        context_used=19999,
         sleep=time.sleep,
     )
     request = client.completions.calls[0]["messages"]
@@ -2392,11 +2495,11 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
     # Middle (5) replaced by one summary; recent 4 kept.
     assert len(messages) == 7
     assert "[Context compaction summary]" in cast("str", messages[2]["content"])
-    assert "merged summary" in cast("str", messages[2]["content"])
+    assert "## Primary Goal" in cast("str", messages[2]["content"])
     # The session was rewritten from the compacted history.
     assert session.events[-1]["type"] == "compaction"
     assert cast("dict[str, Any]", session.events[-1]["payload"])["summary"] == (
-        "merged summary"
+        _valid_summary()
     )
     assert len(session.events) == 8
 
@@ -2422,15 +2525,15 @@ def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
         messages,
         SessionStore(tmp_path / "s.jsonl"),
         step_timeout=0,
-        context_limit=1000,
-        context_used=999,
+        context_limit=20000,
+        context_used=19999,
         sleep=time.sleep,
     )
     assert len(messages) == 9
 
 
 def test_maybe_compact_without_session_uses_live_history() -> None:
-    client = FakeChatClient([[_chunk(content="summary")]])
+    client = FakeChatClient([[_chunk(content=_valid_summary())]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
@@ -2450,8 +2553,8 @@ def test_maybe_compact_without_session_uses_live_history() -> None:
         messages,
         None,
         step_timeout=1800.0,
-        context_limit=1000,
-        context_used=999,
+        context_limit=20000,
+        context_used=19999,
         sleep=time.sleep,
     )
     # Middle (5 messages) replaced by one summary; recent 4 kept.
@@ -2626,7 +2729,7 @@ def test_main_session_parameter_overrides_argument(
 def test_maybe_compact_unfittable_never_sends(tmp_path: Path) -> None:
     # The request cannot fit even after dropping every turn: no call
     # is made and the history is left untouched.
-    client = FakeChatClient([[_chunk(content="summary")]])
+    client = FakeChatClient([[_chunk(content=_valid_summary())]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
@@ -2679,8 +2782,8 @@ def test_maybe_compact_failure_backs_off(tmp_path: Path) -> None:
         "messages": messages,
         "session": SessionStore(tmp_path / "s.jsonl"),
         "step_timeout": 0,
-        "context_limit": 1000,
-        "context_used": 999,
+        "context_limit": 20000,
+        "context_used": 19999,
         "sleep": lambda _s: None,
     }
     first = _maybe_compact(**kwargs, step=1)
@@ -2692,6 +2795,201 @@ def test_maybe_compact_failure_backs_off(tmp_path: Path) -> None:
     # Next step: retries (and fails again).
     assert _maybe_compact(**kwargs, last_failed_at=first, step=2) == 2
     assert len(client.completions.calls) > calls_after_first
+
+
+def test_maybe_compact_rejects_nonconforming_summary(tmp_path: Path) -> None:
+    # The captured bug: a one-line narration plus leaked chat-template
+    # turn must never replace the history. History is untouched and
+    # the failure backs off like any other compaction failure.
+    client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    content=(
+                        "Fold constant confirmed as 608, not 19 — retesting "
+                        "the corrected prototype.< |eom|>< |start|>assistant "
+                        'to=run_shell< |message|>{"command": "ls"}'
+                    )
+                )
+            ]
+        ]
+    )
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+    ]
+    session = SessionStore(tmp_path / "s.jsonl")
+    console = make_console(file=StringIO(), width=80)
+    result = _maybe_compact(
+        console,
+        client,
+        "test-model",
+        messages,
+        session,
+        step_timeout=0,
+        context_limit=20000,
+        context_used=19999,
+        sleep=time.sleep,
+        step=4,
+    )
+    assert result == 4
+    assert len(messages) == 7
+    assert all(event["type"] != "compaction" for event in session.events)
+    assert "Compaction failed" in cast("StringIO", console.file).getvalue()
+
+
+def test_maybe_compact_cuts_leaked_turn_from_valid_summary(
+    tmp_path: Path,
+) -> None:
+    # A valid five-section head with a leaked trailing turn is
+    # accepted with the leak cut off, not rejected wholesale.
+    client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    content=_valid_summary()
+                    + "< |eom|>< |start|>assistant to=run_shell"
+                )
+            ]
+        ]
+    )
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
+    ]
+    _maybe_compact(
+        make_console(file=StringIO(), width=80),
+        client,
+        "test-model",
+        messages,
+        SessionStore(tmp_path / "s.jsonl"),
+        step_timeout=0,
+        context_limit=20000,
+        context_used=19999,
+        sleep=time.sleep,
+    )
+    summary = cast("str", messages[2]["content"])
+    assert "## Primary Goal" in summary
+    assert "< |eom|>" not in summary
+    assert "assistant to=" not in summary
+
+
+def test_run_agent_sanitizes_invalid_json_tool_arguments_in_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The captured crash: a truncated write_file call must not be
+    # re-sent verbatim (proxy 400 on the next request). The stored
+    # assistant message carries a parseable placeholder instead,
+    # while the error feedback still reaches the model.
+    calls = _patch_execute_tool(monkeypatch)
+    client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    tool_calls=[
+                        _delta_tool_call(
+                            0,
+                            call_id="bad-1",
+                            name="write_file",
+                            arguments='{"path": "/tmp/x", "content": "unterminated',
+                        ),
+                    ],
+                ),
+            ],
+            [_chunk(content="done")],
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    assert calls == []
+    sent = client.completions.calls[1]["messages"]
+    assistant = sent[2]
+    assert assistant["role"] == "assistant"
+    stored_arguments = assistant["tool_calls"][0]["function"]["arguments"]
+    parsed = json.loads(stored_arguments)  # must be parseable JSON
+    assert parsed == {
+        "_invalid_arguments": '{"path": "/tmp/x", "content": "unterminated'
+    }
+    # The tool error (with the original arguments) still fed back.
+    assert sent[-1]["content"].startswith(
+        "Error executing write_file: invalid tool-call arguments"
+    )
+
+
+def test_sanitize_assistant_message_defensive_shapes() -> None:
+    # Non-list tool_calls, non-dict calls, calls without a function
+    # dict, empty/blank/non-string arguments, and valid JSON all
+    # pass through unchanged (same object, no rewrite).
+    assert _sanitize_assistant_message({"role": "assistant"}) == {"role": "assistant"}
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "tool_calls": [
+            "not a dict",
+            {"id": "1", "type": "function"},
+            {"id": "2", "function": {"name": "x", "arguments": ""}},
+            {"id": "3", "function": {"name": "x", "arguments": "  "}},
+            {"id": "4", "function": {"name": "x", "arguments": None}},
+            {"id": "5", "function": {"name": "x", "arguments": '{"a": 1}'}},
+            {"id": "6", "function": {"name": "x", "arguments": '["ok"]'}},
+        ],
+    }
+    assert _sanitize_assistant_message(message) is message
+    # A mix: only the invalid one is rewritten; the original is
+    # not mutated.
+    mixed: dict[str, Any] = {
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "1", "function": {"name": "x", "arguments": "{broken"}},
+            {"id": "2", "function": {"name": "y", "arguments": '{"b": 2}'}},
+        ],
+    }
+    sanitised = _sanitize_assistant_message(mixed)
+    assert sanitised is not mixed
+    assert json.loads(sanitised["tool_calls"][0]["function"]["arguments"]) == {
+        "_invalid_arguments": "{broken"
+    }
+    assert sanitised["tool_calls"][1] is mixed["tool_calls"][1]
+    assert mixed["tool_calls"][0]["function"]["arguments"] == "{broken"
+    # Long invalid arguments are capped in the placeholder.
+    long_bad = "x" * 500
+    sanitised = _sanitize_assistant_message(
+        {
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "x", "arguments": long_bad}}],
+        }
+    )
+    placeholder = json.loads(sanitised["tool_calls"][0]["function"]["arguments"])[
+        "_invalid_arguments"
+    ]
+    assert placeholder == "x" * 200
+
+
+def test_run_agent_keeps_valid_tool_arguments_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_execute_tool(monkeypatch)
+    client = FakeChatClient(
+        [
+            _tool_call_stream("c1", "echo hi"),
+            _final_stream("done"),
+        ],
+    )
+    run_agent(client, "test-model", "task")
+    sent = client.completions.calls[1]["messages"]
+    assert sent[2]["tool_calls"][0]["function"]["arguments"] == json.dumps(
+        {"command": "echo hi"}
+    )
 
 
 def test_run_agent_guard_prune_syncs_session_file(

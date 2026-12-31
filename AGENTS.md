@@ -72,7 +72,19 @@ Minimal coding harness.
   responses (falling back to a non-streaming request when the proxy
   rejects streaming), shows reasoning live, and prints step headers
   with the context usage reported by the proxy against the context
-  limit from `client.models.list()` (`resolve_context_limit`). Every
+  limit from `client.models.list()` (`resolve_context_limit`).
+  Assistant messages stored in the history are sanitised before
+  they are ever re-sent: a tool call whose `arguments` are not
+  valid JSON (truncated mid-stream) is rewritten to a parseable
+  placeholder (`_sanitize_assistant_message`, in `agent.py`) so
+  the next request cannot be rejected with `400: ... arguments is
+  not JSON` -- the invalid-arguments error is still fed back to
+  the model as a tool result, capped by `MAX_TOOL_TOKENS` like
+  any other tool result so a huge truncated body is not echoed
+  back verbatim. Non-streaming completions are
+  likewise rebuilt from the parsed tool calls (`streaming.
+  _handle_completion`) instead of dumping the raw SDK message.
+  Every
   agent request carries the `reasoning_effort` selected by
   `--reasoning-effort` (low/medium/high/xhigh, default high, sent
   via the SDK's `reasoning_effort` parameter on streaming, fallback
@@ -140,10 +152,28 @@ Minimal coding harness.
   request is fitted into the context limit with a character-based
   budget reserving `COMPACTION_OUTPUT_RESERVE` tokens for the output
   (`fit_compaction_request`, dropping the oldest turns first); an
-  un-fittable request is never sent. The system prompt and initial
+  un-fittable request is never sent. The fit is deliberately
+  conservative -- only `COMPACTION_FIT_FRACTION` (0.6) of the
+  available budget, because a flat 4 chars/token understates code,
+  hex dumps and base64-ish payloads -- and each rendered message
+  is capped at `MAX_RENDERED_MESSAGE_CHARS` characters
+  (`render_messages`), so one giant `write_file` cannot dominate
+  the summarisation input. The summariser prompt
+  (`COMPACTION_SYSTEM_PROMPT`) demands a complete, grounded
+  five-section checkpoint (`SUMMARY_SECTIONS`), and a reply is
+  accepted only if it carries all five sections in order
+  (`is_valid_summary`); chat-template leakage (`< |eom|>` /
+  `< |start|>`) is cut off first (`sanitize_summary_text`), and
+  a non-conforming reply is treated as a failed compaction
+  (history untouched, back-off) rather than installed as the only
+  record of the compacted turns. The system prompt and initial
   goal are protected and the most recent 4 messages are kept
   verbatim; the recent slice is enlarged so a tool-call pair is never
-  split (`adjust_boundary`). On success the session file is cleared
+  split (`adjust_boundary`) and then size-bounded to
+  `MAX_RECENT_CHARS` (oldest recent messages move into the middle
+  slice, never the last one), so a giant `write_file` call and its
+  error echo cannot survive compaction verbatim and keep the
+  history at the limit. On success the session file is cleared
   and rewritten from the new history (prefix + summary + recent
   messages, `SessionStore.rewrite`) and the original prompt plus the
   summary are shown in a blue `compaction_panel`; a failed

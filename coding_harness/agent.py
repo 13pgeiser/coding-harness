@@ -19,8 +19,10 @@ from .compaction import (
     build_summary_message,
     compaction_timeout,
     fit_compaction_request,
+    is_valid_summary,
     needs_compaction,
     previous_summary_from,
+    sanitize_summary_text,
     split_for_compaction,
 )
 from .config import DEFAULT_REASONING_EFFORT, DEFAULT_STEP_TIMEOUT
@@ -28,6 +30,7 @@ from .dispatch import execute_tool
 from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
 from .requests import _fetch_step
 from .timeouts import StepTimeoutError, run_with_timeout
+from .tokens import truncate_tool_output
 from .ui_panels import (
     compaction_panel,
     format_step_header,
@@ -50,6 +53,56 @@ if TYPE_CHECKING:
     from .streaming import _ToolCall
 
 __all__ = ["run_agent"]
+
+
+def _sanitize_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of an assistant message safe to send back to the proxy.
+
+    A streamed tool call whose ``arguments`` are not valid JSON
+    (truncated mid-stream, or leaked chat-template text) is
+    rewritten to the error string the harness will report for it,
+    so the history never carries an assistant message the proxy
+    will reject with ``400: … tool_calls[0].function.arguments is
+    not JSON`` on the *next* request. Valid calls (and calls with
+    no arguments at all) pass through unchanged. The copy is
+    shallow-copied per tool call; the original message dict (and
+    any session copy already made from it) is left untouched.
+    """
+    tool_calls = message.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return message
+    sanitised_calls: list[Any] = []
+    changed = False
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            sanitised_calls.append(call)
+            continue
+        function = call.get("function")
+        if not isinstance(function, dict):
+            sanitised_calls.append(call)
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str) and arguments.strip():
+            try:
+                json.loads(arguments)
+            except ValueError:
+                changed = True
+                sanitised_calls.append(
+                    {
+                        **call,
+                        "function": {
+                            **function,
+                            "arguments": json.dumps(
+                                {"_invalid_arguments": arguments[:200]},
+                            ),
+                        },
+                    },
+                )
+                continue
+        sanitised_calls.append(call)
+    if not changed:
+        return message
+    return {**message, "tool_calls": sanitised_calls}
 
 
 def _append_message(
@@ -169,7 +222,12 @@ def _execute_tool_calls(  # noqa: PLR0913
         except (TypeError, ValueError):
             func_args = None
         if not isinstance(func_args, dict):
-            result = (
+            # The raw arguments are echoed back so the model can see
+            # what went wrong, but they are capped like any other
+            # tool result: a 155k-character truncated write_file
+            # body must not flood the history a second time (the
+            # assistant message already carries it, sanitised).
+            result = truncate_tool_output(
                 f"Error executing {func_name}: invalid tool-call arguments: "
                 f"{call.arguments!r} is not a JSON object. Send the "
                 "arguments as a JSON object."
@@ -228,12 +286,13 @@ def _maybe_compact(  # noqa: PLR0913
     new history (protected prefix + summary + recent messages), and
     the original prompt plus the summary are shown in a blue panel.
 
-    A failed (or un-fittable) summarisation leaves the history
-    untouched and backs off: the return value records the step of the
-    failure and the next attempt is deferred until ``step`` advances
-    by at least one, so a persistent failure cannot hammer the
-    proxy every step. The step of the last failure (or ``None``)
-    is returned so the caller can track it across steps.
+    A failed (or un-fittable, or non-conforming) summarisation
+    leaves the history untouched and backs off: the return value
+    records the step of the failure and the next attempt is
+    deferred until ``step`` advances by at least one, so a
+    persistent failure cannot hammer the proxy every step. The
+    step of the last failure (or ``None``) is returned so the
+    caller can track it across steps.
     """
     if last_failed_at is not None and step - last_failed_at < 1:
         return last_failed_at
@@ -335,7 +394,23 @@ def _request_summary(  # noqa: PLR0913
             ),
         )
         return None
-    return content.strip() or None
+    summary = sanitize_summary_text(content.strip())
+    if not summary or not is_valid_summary(summary):
+        # A reply that is not the required five-section markdown
+        # (a one-line narration, a leaked chat-template turn) must
+        # never replace the compacted history: keep everything and
+        # back off, exactly like a failed request.
+        console.print(
+            warning_panel(
+                "Context compaction returned a summary that does not "
+                "follow the required format (missing sections or "
+                "chat-template leakage); continuing with the full "
+                "history.",
+                title="Compaction failed",
+            ),
+        )
+        return None
+    return summary
 
 
 # The agent loop
@@ -425,7 +500,7 @@ def run_agent(  # noqa: PLR0913
         _append_message(
             messages,
             session,
-            cast("dict[str, Any]", assistant_message),
+            _sanitize_assistant_message(cast("dict[str, Any]", assistant_message)),
         )
 
         # If the model didn't call a tool, it's finished and replying to the user

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -9,12 +10,16 @@ import pytest
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
 from coding_harness.compaction import (
+    COMPACTION_FIT_FRACTION,
     COMPACTION_MIN_REMAINING,
     COMPACTION_OUTPUT_RESERVE,
     COMPACTION_RATIO,
     COMPACTION_SYSTEM_PROMPT,
     KEEP_RECENT_MESSAGES,
+    MAX_RECENT_CHARS,
+    MAX_RENDERED_MESSAGE_CHARS,
     SUMMARY_HEADER,
+    SUMMARY_SECTIONS,
     _request_chars,
     adjust_boundary,
     build_compaction_request,
@@ -22,10 +27,12 @@ from coding_harness.compaction import (
     compaction_timeout,
     extract_summary_text,
     fit_compaction_request,
+    is_valid_summary,
     needs_compaction,
     previous_summary_from,
     protected_prefix_length,
     render_messages,
+    sanitize_summary_text,
     split_for_compaction,
 )
 
@@ -125,6 +132,61 @@ def test_split_small_history_has_empty_middle() -> None:
     assert recent == messages[2:]
 
 
+def test_split_bounds_recent_slice_by_size() -> None:
+    # A giant write_file call plus its error echo must not survive
+    # compaction verbatim: oldest recent messages move into the
+    # middle slice (still summarised), keeping only the last one.
+    messages = [
+        _msg("system", content="sys"),
+        _msg("user", content="goal"),
+        _msg("assistant", content="old"),
+        _msg("user", content="older"),
+        _msg(
+            "assistant",
+            content="",
+            tool_calls=[
+                {
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "x", "content": "y" * 30000}),
+                    }
+                }
+            ],
+        ),
+        _msg("tool", content="error echo " + "z" * 30000),
+        _msg("assistant", content="last"),
+    ]
+    middle, recent = split_for_compaction(messages, keep_recent=4)
+    assert len(recent) == 1
+    assert recent[0] == messages[-1]
+    # The oversized pair is in the middle, in order, after the
+    # originally-middle messages.
+    assert middle[-2:] == messages[4:6]
+    assert middle[:2] == messages[2:4]
+
+
+def test_split_recent_size_cap_keeps_single_oversized_last() -> None:
+    # The last message alone exceeds the cap: it is still kept
+    # (never silently rewritten), with everything else compacted.
+    messages = [
+        _msg("system", content="sys"),
+        _msg("user", content="goal"),
+        _msg("assistant", content="a"),
+        _msg("user", content="b"),
+        _msg("assistant", content="x" * 30000),
+    ]
+    middle, recent = split_for_compaction(messages, keep_recent=4)
+    assert recent == messages[-1:]
+    assert middle == messages[2:4]
+
+
+def test_split_recent_size_cap_custom() -> None:
+    messages = _history(["system", "user", "assistant", "user", "assistant", "user"])
+    middle, recent = split_for_compaction(messages, keep_recent=4, max_recent_chars=5)
+    assert recent == messages[-1:]
+    assert middle == messages[2:5]
+
+
 def test_split_never_orphans_tool_response() -> None:
     messages = [
         _msg("system", content="sys"),
@@ -203,6 +265,26 @@ def test_compaction_constants() -> None:
     assert COMPACTION_RATIO == 0.8
     assert COMPACTION_MIN_REMAINING == 24000
     assert COMPACTION_OUTPUT_RESERVE == 8192
+    assert COMPACTION_FIT_FRACTION == 0.6
+    assert MAX_RENDERED_MESSAGE_CHARS == 8000
+    assert MAX_RECENT_CHARS == 20000
+    assert SUMMARY_SECTIONS == (
+        "## Primary Goal",
+        "## Constraints & Preferences",
+        "## Completed Actions & Decisions",
+        "## Current State & Artifacts",
+        "## Unresolved Issues & Next Steps",
+    )
+
+
+def test_compaction_system_prompt_requires_all_sections() -> None:
+    # The prompt and is_valid_summary must stay in step: every
+    # required section heading is demanded by the prompt.
+    for section in SUMMARY_SECTIONS:
+        assert section in COMPACTION_SYSTEM_PROMPT
+    assert "never" in COMPACTION_SYSTEM_PROMPT.lower()
+    assert "< |eom|>" in COMPACTION_SYSTEM_PROMPT
+    assert "tool_call" in COMPACTION_SYSTEM_PROMPT
 
 
 # --- compaction_timeout ------------------------------------------------------
@@ -355,6 +437,48 @@ def test_render_messages_empty() -> None:
     assert render_messages([]) == ""
 
 
+def test_render_messages_truncates_long_message() -> None:
+    # One giant tool result must not dominate the summarisation
+    # request: head kept, tail replaced by an omission marker.
+    messages = [_msg("tool", content="head " + "x" * 100)]
+    rendered = render_messages(messages, max_chars=20)
+    assert rendered.startswith("[tool] head ")
+    assert "more character(s) omitted" in rendered
+    assert len(rendered) < 100
+    # Short messages pass through unchanged.
+    assert render_messages([_msg("tool", content="short")], max_chars=20) == (
+        "[tool] short"
+    )
+
+
+def test_render_messages_truncates_tool_call_arguments() -> None:
+    messages = [
+        _msg(
+            "assistant",
+            content="",
+            tool_calls=[
+                {
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "x", "content": "y" * 200}),
+                    }
+                }
+            ],
+        )
+    ]
+    rendered = render_messages(messages, max_chars=60)
+    assert rendered.startswith("  tool_call: write_file(")
+    assert "more character(s) omitted" in rendered
+    assert "y" * 200 not in rendered
+
+
+def test_render_messages_default_cap() -> None:
+    messages = [_msg("tool", content="x" * (MAX_RENDERED_MESSAGE_CHARS + 10))]
+    rendered = render_messages(messages)
+    assert "more character(s) omitted" in rendered
+    assert len(rendered) < MAX_RENDERED_MESSAGE_CHARS + 100
+
+
 # --- previous_summary_from ---------------------------------------------------
 
 
@@ -448,7 +572,16 @@ def test_fit_compaction_request_no_limit_unchanged() -> None:
 
 
 def test_fit_compaction_request_drops_oldest_turns() -> None:
-    request = _request_with_turns(*[f"turn {i} " + "x" * 200 for i in range(6)])
+    # A short system prompt keeps the (now much larger) real
+    # COMPACTION_SYSTEM_PROMPT out of the tight-budget arithmetic.
+    request = [
+        _msg("system", content="S"),
+        _msg(
+            "user",
+            content="New conversation turns:\n\n"
+            + "\n".join(f"[assistant] turn {i} " + "x" * 200 for i in range(6)),
+        ),
+    ]
     fitted = fit_compaction_request(request, context_limit=500, output_reserve=100)
     assert fitted is not None
     assert fitted is not request
@@ -457,6 +590,28 @@ def test_fit_compaction_request_drops_oldest_turns() -> None:
     assert "turn 5" in body
     # The input request was not mutated.
     assert "turn 0" in cast("str", request[-1]["content"])
+
+
+def test_fit_compaction_request_uses_fraction_of_budget() -> None:
+    # With fit_fraction=1.0 a request at 90% of the budget fits;
+    # with the default 0.6 it is dropped down instead.
+    request = [
+        _msg("system", content="S"),
+        _msg(
+            "user",
+            content="h\n\n" + "\n".join("[assistant] " + "x" * 600 for _ in range(4)),
+        ),
+    ]
+    assert (
+        fit_compaction_request(
+            request, context_limit=1000, output_reserve=100, fit_fraction=1.0
+        )
+        is request
+    )
+    fitted = fit_compaction_request(request, context_limit=1000, output_reserve=100)
+    assert fitted is not request
+    assert fitted is not None
+    assert _request_chars(fitted) <= int(900 * 4 * COMPACTION_FIT_FRACTION)
 
 
 def test_fit_compaction_request_keeps_tool_call_lines_with_block() -> None:
@@ -599,3 +754,64 @@ def test_fit_compaction_request_non_string_last_content() -> None:
     # be fitted by dropping blocks.
     request = [_msg("system", content="x" * 100), _msg("user", content=None)]
     assert fit_compaction_request(request, context_limit=20, output_reserve=10) is None
+
+
+def _valid_summary() -> str:
+    return (
+        "## Primary Goal\n"
+        "Do the thing.\n"
+        "\n"
+        "## Constraints & Preferences\n"
+        "- Use X.\n"
+        "\n"
+        "## Completed Actions & Decisions\n"
+        "- Built a.py.\n"
+        "\n"
+        "## Current State & Artifacts\n"
+        "- a.py exists.\n"
+        "\n"
+        "## Unresolved Issues & Next Steps\n"
+        "- Run the tests."
+    )
+
+
+# --- sanitize_summary_text / is_valid_summary -------------------------------
+
+
+def test_sanitize_summary_text_cuts_at_leakage() -> None:
+    assert sanitize_summary_text("head< |eom|>junk") == "head"
+    assert (
+        sanitize_summary_text(
+            "head< |eom|>< |start|>assistant to=run_shell< |message|>x"
+        )
+        == "head"
+    )
+    # Case-insensitive, and a leading marker cuts everything.
+    assert sanitize_summary_text("< |EOM|>junk") == ""
+    assert sanitize_summary_text("no markers here") == "no markers here"
+    assert sanitize_summary_text("") == ""
+
+
+def test_is_valid_summary_accepts_all_sections_in_order() -> None:
+    assert is_valid_summary(_valid_summary()) is True
+    # A valid head with a leaked trailing turn still counts: the
+    # leak is cut before validation.
+    assert is_valid_summary(_valid_summary() + "< |eom|>junk") is True
+
+
+def test_is_valid_summary_rejects_missing_or_reordered_sections() -> None:
+    assert is_valid_summary("Just a one-line narration.") is False
+    assert is_valid_summary("") is False
+    assert is_valid_summary("   ") is False
+    missing = _valid_summary().replace("## Unresolved Issues & Next Steps\n", "")
+    assert is_valid_summary(missing) is False
+    reordered = (
+        "## Unresolved Issues & Next Steps\n- x\n"
+        "## Primary Goal\nx\n"
+        "## Constraints & Preferences\n- x\n"
+        "## Completed Actions & Decisions\n- x\n"
+        "## Current State & Artifacts\n- x\n"
+    )
+    assert is_valid_summary(reordered) is False
+    # Only a leak: nothing valid remains after sanitising.
+    assert is_valid_summary("< |eom|>assistant to=run_shell") is False

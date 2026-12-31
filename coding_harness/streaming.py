@@ -89,7 +89,24 @@ def _handle_completion(
                 ),
             ),
         )
-    return content, tool_calls, msg.model_dump(exclude_none=True), usage
+    # Rebuild the message from the parsed parts rather than dumping
+    # the raw SDK object: a custom tool call (no ``function``) would
+    # otherwise be echoed back verbatim, and a function call with
+    # missing arguments would be re-sent with ``arguments=None``.
+    assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        assistant_message["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": call.type,
+                "function": {
+                    "name": call.name,
+                    "arguments": call.arguments or "",
+                },
+            }
+            for call in tool_calls
+        ]
+    return content, tool_calls, assistant_message, usage
 
 
 def _consume_stream(
