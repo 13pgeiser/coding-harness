@@ -14,16 +14,19 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .compaction import (
+    _RETRY_HINT,
+    COMPACTION_MAX_ATTEMPTS,
+    REJECTED_SUMMARY_PREVIEW_CHARS,
     _content_text,
     build_compaction_request,
     build_summary_message,
     compaction_timeout,
     fit_compaction_request,
-    is_valid_summary,
     needs_compaction,
     previous_summary_from,
     sanitize_summary_text,
     split_for_compaction,
+    summary_validation_error,
 )
 from .config import DEFAULT_REASONING_EFFORT, DEFAULT_STEP_TIMEOUT
 from .dispatch import execute_tool
@@ -349,39 +352,20 @@ def _maybe_compact(  # noqa: PLR0913
     return None
 
 
-def _request_summary(  # noqa: PLR0913
+def _request_summary_once(  # noqa: PLR0913
     console: Console,
     client: _ChatClient,
     model: str,
-    middle: list[ChatCompletionMessageParam],
+    request: list[ChatCompletionMessageParam],
     *,
     step_timeout: float | None,
-    context_limit: int | None,
     sleep: Callable[[float], None],
 ) -> str | None:
-    """Request a summary of ``middle``; ``None`` on any failure.
+    """Send one fitted compaction ``request``; ``None`` on transport failure.
 
-    The request is built from the live middle slice (merging the
-    previous summary from the live history) and fitted into
-    ``context_limit`` before sending; an un-fittable request is
-    never sent. Failures are shown as a warning panel.
+    Transport failures are shown as a warning panel (the retry in
+    :func:`_request_summary` only covers non-conforming replies).
     """
-    request = fit_compaction_request(
-        build_compaction_request(
-            middle, previous_summary=previous_summary_from(middle)
-        ),
-        context_limit=context_limit,
-    )
-    if request is None:
-        console.print(
-            warning_panel(
-                "Context compaction could not fit the summarisation "
-                "request into the context limit; continuing with the "
-                "full history.",
-                title="Compaction failed",
-            ),
-        )
-        return None
     try:
         with elapsed_spinner(
             console, "Compacting context…", total=compaction_timeout(step_timeout)
@@ -404,23 +388,93 @@ def _request_summary(  # noqa: PLR0913
             ),
         )
         return None
-    summary = sanitize_summary_text(content.strip())
-    if not summary or not is_valid_summary(summary):
-        # A reply that is not the required five-section markdown
-        # (a one-line narration, a leaked chat-template turn) must
-        # never replace the compacted history: keep everything and
-        # back off, exactly like a failed request.
+    return content
+
+
+def _request_summary(  # noqa: PLR0913
+    console: Console,
+    client: _ChatClient,
+    model: str,
+    middle: list[ChatCompletionMessageParam],
+    *,
+    step_timeout: float | None,
+    context_limit: int | None,
+    sleep: Callable[[float], None],
+    max_attempts: int = COMPACTION_MAX_ATTEMPTS,
+) -> str | None:
+    """Request a summary of ``middle``; ``None`` on any failure.
+
+    The request is built from the live middle slice (merging the
+    previous summary from the live history) and fitted into
+    ``context_limit`` before sending; an un-fittable request is
+    never sent. Failures are shown as a warning panel.
+
+    A non-conforming reply (not the required five-section markdown:
+    a one-line narration, a leaked chat-template turn, a truncated
+    section) must never replace the compacted history. The captured
+    failure was stochastic — the same input failed twice, then
+    succeeded one step later — so the request is retried once with
+    the specific validation error appended as a user message,
+    rather than abandoning the history at 80%+ of the limit. Only
+    after every attempt fails is the history left untouched (with
+    the reason and a preview of the rejected reply shown, so the
+    next failure is diagnosable from the log).
+    """
+    request = fit_compaction_request(
+        build_compaction_request(
+            middle, previous_summary=previous_summary_from(middle)
+        ),
+        context_limit=context_limit,
+    )
+    if request is None:
         console.print(
             warning_panel(
-                "Context compaction returned a summary that does not "
-                "follow the required format (missing sections or "
-                "chat-template leakage); continuing with the full "
-                "history.",
+                "Context compaction could not fit the summarisation "
+                "request into the context limit; continuing with the "
+                "full history.",
                 title="Compaction failed",
             ),
         )
         return None
-    return summary
+    last_error: str | None = None
+    last_content = ""
+    for attempt in range(max(1, max_attempts)):
+        content = _request_summary_once(
+            console,
+            client,
+            model,
+            request,
+            step_timeout=step_timeout,
+            sleep=sleep,
+        )
+        if content is None:
+            return None
+        last_content = content
+        summary = sanitize_summary_text(content.strip())
+        error = summary_validation_error(summary)
+        if error is None:
+            return summary
+        last_error = error
+        if attempt + 1 < max_attempts:
+            # Re-ask with the specific defect named; the fitted
+            # request is unchanged apart from the appended hint.
+            request = [
+                *request,
+                cast(
+                    "ChatCompletionMessageParam",
+                    {"role": "user", "content": _RETRY_HINT.format(error=error)},
+                ),
+            ]
+    console.print(
+        warning_panel(
+            f"Context compaction returned a non-conforming summary "
+            f"({last_error}); continuing with the full history.\n\n"
+            f"Rejected reply (first {REJECTED_SUMMARY_PREVIEW_CHARS} "
+            f"characters):\n{last_content.strip()[:REJECTED_SUMMARY_PREVIEW_CHARS]}",
+            title="Compaction failed",
+        ),
+    )
+    return None
 
 
 # The agent loop

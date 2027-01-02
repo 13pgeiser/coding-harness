@@ -1767,6 +1767,7 @@ def test_run_agent_context_length_400_after_failed_compaction_raises(
             _tool_call_stream("c3", "echo 3"),
             _tool_call_stream("c4", "echo 4"),
             _compact_stream("not a five-section summary"),
+            _compact_stream("still not a five-section summary"),
             _final_stream("done"),
         ],
         overflow_on_call=4,
@@ -1780,7 +1781,9 @@ def test_run_agent_context_length_400_after_failed_compaction_raises(
             console=make_console(file=StringIO(), width=80),
             context_limit=262144,
         )
-    assert len(client.completions.calls) == 5  # no blind retry
+    # Both compaction attempts are spent (first + retry) before the
+    # error propagates; no blind retry of the unchanged history.
+    assert len(client.completions.calls) == 6
 
 
 def test_run_agent_other_400_raises_immediately() -> None:
@@ -2750,7 +2753,9 @@ def test_maybe_compact_second_time_merges_previous_summary(tmp_path: Path) -> No
 
 
 def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
-    client = FakeChatClient([[_chunk(content="   ")]])
+    # The empty reply is retried once (with the specific error
+    # named); both attempts empty, so history is left untouched.
+    client = FakeChatClient([[_chunk(content="   ")], [_chunk(content="   ")]])
     messages: list[ChatCompletionMessageParam] = [
         cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
         cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
@@ -2775,6 +2780,72 @@ def test_maybe_compact_empty_summary_keeps_history(tmp_path: Path) -> None:
         sleep=time.sleep,
     )
     assert len(messages) == 9
+    assert len(client.completions.calls) == 2
+    assert "the reply was empty" in cast(
+        "str", client.completions.calls[1]["messages"][-1]["content"]
+    )
+
+
+def test_maybe_compact_retries_nonconforming_then_succeeds(
+    tmp_path: Path,
+) -> None:
+    # The captured bug round 4: the first reply is non-conforming
+    # (here a truncated section, the shape of the field failures),
+    # the retry with the specific error named returns a valid
+    # summary, and the history is compacted instead of abandoned.
+    client = FakeChatClient(
+        [
+            [
+                _chunk(
+                    content=(
+                        "## Primary Goal\nthe goal\n\n"
+                        "## Constraints & Preferences\n- Use X.\n\n"
+                        "## Completed Actions & Decisions\n"
+                    )
+                )
+            ],
+            [_chunk(content=_valid_summary())],
+        ]
+    )
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u4"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a4"}),
+    ]
+    session = SessionStore(tmp_path / "s.jsonl")
+    result = _maybe_compact(
+        make_console(file=StringIO(), width=80),
+        client,
+        "test-model",
+        messages,
+        session,
+        step_timeout=0,
+        context_limit=20000,
+        context_used=19999,
+        sleep=time.sleep,
+        step=1,
+    )
+    assert result is None
+    assert len(client.completions.calls) == 2
+    # The retry re-sends the fitted request plus one user hint
+    # naming the specific defect.
+    retry_messages = client.completions.calls[1]["messages"]
+    assert (
+        retry_messages[: len(client.completions.calls[0]["messages"])]
+        == (client.completions.calls[0]["messages"])
+    )
+    hint = cast("str", retry_messages[-1]["content"])
+    assert "## Completed Actions & Decisions" in hint
+    assert "no content" in hint
+    assert len(messages) == 7
+    assert "[Context compaction summary]" in cast("str", messages[2]["content"])
+    assert session.events[-1]["type"] == "compaction"
 
 
 def test_maybe_compact_without_session_uses_live_history() -> None:
@@ -3103,19 +3174,18 @@ def test_maybe_compact_failure_backs_off(tmp_path: Path) -> None:
 
 def test_maybe_compact_rejects_nonconforming_summary(tmp_path: Path) -> None:
     # The captured bug: a one-line narration plus leaked chat-template
-    # turn must never replace the history. History is untouched and
-    # the failure backs off like any other compaction failure.
+    # turn must never replace the history. The retry (with the
+    # specific error named) also fails here, so history is untouched
+    # and the failure backs off like any other compaction failure.
+    leaked = (
+        "Fold constant confirmed as 608, not 19 — retesting "
+        "the corrected prototype.< |eom|>< |start|>assistant "
+        'to=run_shell< |message|>{"command": "ls"}'
+    )
     client = FakeChatClient(
         [
-            [
-                _chunk(
-                    content=(
-                        "Fold constant confirmed as 608, not 19 — retesting "
-                        "the corrected prototype.< |eom|>< |start|>assistant "
-                        'to=run_shell< |message|>{"command": "ls"}'
-                    )
-                )
-            ]
+            [_chunk(content=leaked)],
+            [_chunk(content=leaked)],
         ]
     )
     messages: list[ChatCompletionMessageParam] = [
@@ -3144,7 +3214,17 @@ def test_maybe_compact_rejects_nonconforming_summary(tmp_path: Path) -> None:
     assert result == 4
     assert len(messages) == 7
     assert all(event["type"] != "compaction" for event in session.events)
-    assert "Compaction failed" in cast("StringIO", console.file).getvalue()
+    output = cast("StringIO", console.file).getvalue()
+    assert "Compaction failed" in output
+    # The failure now names the specific reason and shows the
+    # rejected reply, instead of a generic message. Assert in
+    # fragments: the 80-col panel wraps the quoted section name
+    # across lines (with ANSI codes between the fragments).
+    assert "missing the required" in output
+    assert "section '## Primary Goal'" in output
+    assert "Rejected reply" in output
+    assert "Fold constant confirmed as 608" in output
+    assert len(client.completions.calls) == 2
 
 
 def test_maybe_compact_cuts_leaked_turn_from_valid_summary(

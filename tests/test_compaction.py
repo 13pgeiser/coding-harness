@@ -11,6 +11,7 @@ from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
 from coding_harness.compaction import (
     COMPACTION_FIT_FRACTION,
+    COMPACTION_MAX_ATTEMPTS,
     COMPACTION_MIN_REMAINING,
     COMPACTION_OUTPUT_RESERVE,
     COMPACTION_RATIO,
@@ -18,6 +19,7 @@ from coding_harness.compaction import (
     KEEP_RECENT_MESSAGES,
     MAX_RECENT_CHARS,
     MAX_RENDERED_MESSAGE_CHARS,
+    REJECTED_SUMMARY_PREVIEW_CHARS,
     SUMMARY_HEADER,
     SUMMARY_SECTIONS,
     _request_chars,
@@ -34,6 +36,7 @@ from coding_harness.compaction import (
     render_messages,
     sanitize_summary_text,
     split_for_compaction,
+    summary_validation_error,
 )
 
 # --- helpers -----------------------------------------------------------------
@@ -266,6 +269,8 @@ def test_compaction_constants() -> None:
     assert COMPACTION_MIN_REMAINING == 24000
     assert COMPACTION_OUTPUT_RESERVE == 8192
     assert COMPACTION_FIT_FRACTION == 0.6
+    assert COMPACTION_MAX_ATTEMPTS == 2
+    assert REJECTED_SUMMARY_PREVIEW_CHARS == 400
     assert MAX_RENDERED_MESSAGE_CHARS == 8000
     assert MAX_RECENT_CHARS == 20000
     assert SUMMARY_SECTIONS == (
@@ -790,6 +795,12 @@ def test_sanitize_summary_text_cuts_at_leakage() -> None:
     assert sanitize_summary_text("< |EOM|>junk") == ""
     assert sanitize_summary_text("no markers here") == "no markers here"
     assert sanitize_summary_text("") == ""
+    # ChatML form, with and without the space, and a bare fake
+    # turn header with no marker at all.
+    assert sanitize_summary_text("head< |im_start|>assistant\nleak") == "head"
+    assert sanitize_summary_text("head< |im_end|>junk") == "head"
+    assert sanitize_summary_text("head\nassistant to=run_shell\n{}") == "head"
+    assert sanitize_summary_text("< |im_start|>assistant to=x") == ""
 
 
 def test_is_valid_summary_accepts_all_sections_in_order() -> None:
@@ -815,3 +826,55 @@ def test_is_valid_summary_rejects_missing_or_reordered_sections() -> None:
     assert is_valid_summary(reordered) is False
     # Only a leak: nothing valid remains after sanitising.
     assert is_valid_summary("< |eom|>assistant to=run_shell") is False
+
+
+def test_is_valid_summary_requires_content_and_line_anchored_headings() -> None:
+    # A heading with no body (truncated mid-section) is not a
+    # summary of that part of the state.
+    assert (
+        is_valid_summary(
+            _valid_summary().replace(
+                "## Completed Actions & Decisions\n- Built a.py.",
+                "## Completed Actions & Decisions",
+            )
+        )
+        is False
+    )
+    # "###" is not a "##" heading, and a heading mentioned inside
+    # a bullet does not count.
+    assert is_valid_summary(_valid_summary().replace("## ", "### ")) is False
+    embedded = _valid_summary().replace(
+        "## Primary Goal\nDo the thing.", "- see ## Primary Goal\nDo the thing."
+    )
+    assert is_valid_summary(embedded) is False
+    # A trailing colon after the heading is still the heading.
+    assert (
+        is_valid_summary(
+            _valid_summary().replace("## Primary Goal", "## Primary Goal:")
+        )
+        is True
+    )
+    # A valid head with a ChatML leak is accepted (leak cut off).
+    assert is_valid_summary(_valid_summary() + "< |im_start|>assistant\nleak") is True
+
+
+def test_summary_validation_error_names_the_defect() -> None:
+    assert summary_validation_error(_valid_summary()) is None
+    assert summary_validation_error("") == "the reply was empty"
+    assert summary_validation_error("   ") == "the reply was empty"
+    assert (
+        summary_validation_error("< |eom|>assistant to=x")
+        == "the reply contained only chat-template leakage"
+    )
+    assert (
+        summary_validation_error("Just a narration.")
+        == "missing the required section '## Primary Goal'"
+    )
+    truncated = _valid_summary().replace(
+        "## Unresolved Issues & Next Steps\n- Run the tests.",
+        "## Unresolved Issues & Next Steps",
+    )
+    assert (
+        summary_validation_error(truncated)
+        == "the section '## Unresolved Issues & Next Steps' has no content"
+    )

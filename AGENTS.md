@@ -166,9 +166,18 @@ System prompt + initial goal are protected; the most recent 4
 messages are kept verbatim (boundary enlarged so a tool-call pair
 is never split, then bounded to `MAX_RECENT_CHARS` by moving oldest
 recent messages into the middle slice). A reply is accepted only if
-it carries all five `SUMMARY_SECTIONS` in order after
-`sanitize_summary_text` cuts chat-template leakage; non-conforming
-replies leave history untouched and back off for at least one step.
+it carries all five `SUMMARY_SECTIONS` in order, each with content,
+after `sanitize_summary_text` cuts chat-template leakage
+(`< |eom|>`/`< |start|>`, ChatML `< |im_start|>`/`< |im_end|>`, and a
+bare fake `assistant to=` turn). The validator
+(`summary_validation_error`, behind `is_valid_summary`) is
+line-anchored — a `##` mentioned inside a bullet does not count.
+Non-conforming replies are retried once (`COMPACTION_MAX_ATTEMPTS=2`)
+with the specific validation error appended as a user message; only
+after both attempts fail is history left untouched (back-off for at
+least one step, and the failure panel names the reason plus a
+400-char preview of the rejected reply). Transport failures are not
+retried here — `_request_response` already retries transient ones.
 On success the session file is cleared and rewritten from the new
 history (`SessionStore.rewrite`) and a blue `compaction_panel`
 shows the original prompt plus the summary. The usage check only
