@@ -391,7 +391,9 @@ def test_render_tool_result_warns_on_truncated_output() -> None:
         console,
         "run_shell",
         {"command": "yes"},
-        "exit code: 0\nSTDOUT:\nx\n[output truncated by the harness: ...]",
+        "exit code: 0\nSTDOUT:\nx\n[output truncated by the harness: the "
+        "original output was 999 tokens (limit: 16384 tokens); the "
+        "remainder was dropped.]",
     )
     output = stream.getvalue()
     assert "Tool output truncated" in output

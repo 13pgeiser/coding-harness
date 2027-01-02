@@ -107,7 +107,12 @@ underscore alias for `--reasoning-effort`).
 - `execute_tool` never raises: failures are returned as strings for
   the model, and argument aliases are accepted. Results over
   `MAX_TOOL_TOKENS=16384` tokens are truncated (head kept, notice
-  naming the original count appended).
+  naming the original count appended). Only a notice appended by
+  `truncate_tool_output` itself (`is_truncated_output`) exempts a
+  result from re-truncation: a `[output truncated` inside the
+  *content* (e.g. a `grep` over a session log recording a truncated
+  result) is data, not an exemption — substring-matching it let a
+  323k-char dump in uncut and past the context limit.
 - `read_file`: 1-based, inclusive `start_line`/`end_line`, `end_line`
   clamped to EOF, max `MAX_READ_LINES=2000` per call (longer ranges
   raise `ToolError`, not a silent cut). `write_file`/`edit_file` are
@@ -166,7 +171,15 @@ it carries all five `SUMMARY_SECTIONS` in order after
 replies leave history untouched and back off for at least one step.
 On success the session file is cleared and rewritten from the new
 history (`SessionStore.rewrite`) and a blue `compaction_panel`
-shows the original prompt plus the summary.
+shows the original prompt plus the summary. The usage check only
+runs *after* a step, on usage reported before the tool results just
+appended, so one oversized result can jump the history past the
+limit in a single step: a 400 `APIStatusError` whose message
+mentions a context length (`requests._is_context_length_error`)
+forces one compaction (ignoring the threshold and failure
+back-off) and retries the step; a second rejection, a failed
+compaction, or no known `context_limit` re-raises. Other 400s are
+not retried.
 
 ## Session (`session.py`)
 

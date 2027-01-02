@@ -59,7 +59,11 @@ from coding_harness.main import (
     main,
     tools,
 )
-from coding_harness.requests import _is_transient_error, _request_response
+from coding_harness.requests import (
+    _is_context_length_error,
+    _is_transient_error,
+    _request_response,
+)
 from coding_harness.session import SessionStore
 from coding_harness.streaming import (
     _accumulate_tool_call,
@@ -248,6 +252,35 @@ class FakeCompletions:
         if stream and not self._stream_returns_completion:
             return iter(item)
         return item
+
+
+class _OverflowCompletions(FakeCompletions):
+    """Like :class:`FakeCompletions`, but raises a context-length 400
+    on the first ``overflow_on_call``-th call (0-based) instead of
+    returning a response — replaying the crash in fail/fail.log."""
+
+    def __init__(self, responses: list[Any], *, overflow_on_call: int) -> None:
+        super().__init__(responses)
+        self._overflow_on_call = overflow_on_call
+        self._overflowed = False
+
+    def create(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        if not self._overflowed and len(self.calls) == self._overflow_on_call:
+            self._overflowed = True
+            raise _context_length_error()
+        return super().create(**kwargs)
+
+
+class _ContextOverflowClient:
+    def __init__(self, responses: list[Any], *, overflow_on_call: int) -> None:
+        self.completions = _OverflowCompletions(
+            responses, overflow_on_call=overflow_on_call
+        )
+        self._chat = FakeChat(self.completions)
+
+    @property
+    def chat(self) -> FakeChat:
+        return self._chat
 
 
 class FakeChat:
@@ -1622,6 +1655,151 @@ def test_request_response_retries_report_to_console() -> None:
     assert RETRY_DELAYS == (5.0, 15.0, 60.0, 240.0)
 
 
+def _context_length_error() -> APIStatusError:
+    """The 400 from fail/fail.log, verbatim in wording."""
+    request = httpx.Request("POST", "http://proxy.test/v1/chat/completions")
+    return APIStatusError(
+        "Error code: 400 - This model's maximum context length is "
+        "262144 tokens: the request (288071 tokens) exceeds the "
+        "available context size (262144 tokens) and leaves nothing "
+        "to generate into; shorten the prompt by at least 25928 tokens",
+        response=httpx.Response(400, request=request),
+        body=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (_context_length_error(), True),
+        (_api_error(400), False),  # a plain 400 is not a context overflow
+        (_api_error(500), False),
+        (APIConnectionError(request=httpx.Request("POST", "http://x")), False),
+        (ValueError("context length"), False),  # only APIStatusError counts
+    ],
+)
+def test_is_context_length_error(exc: Exception, expected: bool) -> None:  # noqa: FBT001
+    assert _is_context_length_error(exc) is expected
+
+
+def test_is_context_length_error_without_status_code() -> None:
+    exc = _context_length_error()
+    exc.status_code = cast("Any", None)  # simulate an unknown status code
+    assert _is_context_length_error(exc) is False
+
+
+def test_run_agent_compacts_and_retries_after_context_length_400(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression for fail/fail.log: one oversized tool result jumped
+    the history from 182519 (69.6%, below the 80% trigger) to 288071
+    tokens, and the 400 crashed the run. The reported usage lagged
+    the tool results, so compaction must be forced and the step
+    retried, not only checked on the next step."""
+    _patch_execute_tool(monkeypatch, result="out")
+    stream = StringIO()
+    # Four steps of tool calls (enough middle for compaction), then
+    # the proxy rejects the next request as over-long; the
+    # compaction call succeeds and the retried step finishes.
+    client = _ContextOverflowClient(
+        [
+            _tool_call_stream("c1", "echo 1", usage=182519),
+            _tool_call_stream("c2", "echo 2"),
+            _tool_call_stream("c3", "echo 3"),
+            _tool_call_stream("c4", "echo 4"),
+            _compact_stream(_valid_summary()),
+            _final_stream("done"),
+        ],
+        overflow_on_call=4,
+    )
+    session = SessionStore(tmp_path / "s.jsonl")
+    run_agent(
+        client,
+        "test-model",
+        "task",
+        step_timeout=0,
+        console=make_console(file=stream, width=200),
+        context_limit=262144,
+        session=session,
+    )
+    # The retried step saw the compacted history.
+    assert len(client.completions.calls) == 6
+    final_messages = client.completions.calls[-1]["messages"]
+    assert any(
+        isinstance(cast("dict[str, Any]", m).get("content"), str)
+        and "[Context compaction summary]"
+        in str(
+            cast("dict[str, Any]", m).get("content"),
+        )
+        for m in final_messages
+    )
+    assert "Context limit exceeded" in stream.getvalue()
+    assert [event["type"] for event in session.events].count("compaction") == 1
+
+
+def test_run_agent_context_length_400_without_context_limit_raises() -> None:
+    # Without a known limit there is nothing to compact into, so the
+    # 400 must propagate instead of looping. (The rejected call is
+    # counted by the fake's ``calls`` only when it returns.)
+    client = _ContextOverflowClient([_final_stream("done")], overflow_on_call=0)
+    with pytest.raises(APIStatusError):
+        run_agent(
+            client,
+            "test-model",
+            "task",
+            step_timeout=0,
+            console=make_console(file=StringIO(), width=80),
+        )
+    assert len(client.completions.calls) == 0
+
+
+def test_run_agent_context_length_400_after_failed_compaction_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Compaction fails (bad summary): the history is unchanged, so a
+    # retry would 400 again; the original error must propagate.
+    _patch_execute_tool(monkeypatch, result="out")
+    client = _ContextOverflowClient(
+        [
+            _tool_call_stream("c1", "echo 1", usage=182519),
+            _tool_call_stream("c2", "echo 2"),
+            _tool_call_stream("c3", "echo 3"),
+            _tool_call_stream("c4", "echo 4"),
+            _compact_stream("not a five-section summary"),
+            _final_stream("done"),
+        ],
+        overflow_on_call=4,
+    )
+    with pytest.raises(APIStatusError):
+        run_agent(
+            client,
+            "test-model",
+            "task",
+            step_timeout=0,
+            console=make_console(file=StringIO(), width=80),
+            context_limit=262144,
+        )
+    assert len(client.completions.calls) == 5  # no blind retry
+
+
+def test_run_agent_other_400_raises_immediately() -> None:
+    # A non-context 400 must propagate at once (no compaction, no
+    # retry): _request_response raises permanent 400s immediately,
+    # and run_agent only recovers context-length rejections.
+    completions = _FlakyCompletions([_api_error(400)], iter([]))
+    with pytest.raises(APIStatusError):
+        run_agent(
+            _FlakyClient(completions),
+            "test-model",
+            "task",
+            step_timeout=0,
+            console=make_console(file=StringIO(), width=80),
+            context_limit=262144,
+        )
+    assert len(completions.calls) == 1
+
+
 def test_run_agent_fallback_when_streaming_rejected(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -2791,6 +2969,65 @@ def test_main_session_parameter_overrides_argument(
         == 0
     )
     assert agent_calls[0]["session"].path == via_param
+
+
+def test_maybe_compact_forced_without_middle_reports_failure() -> None:
+    # A forced attempt with no middle slice (only the protected
+    # prefix + recent messages) must report failure, not success,
+    # so run_agent re-raises instead of retrying forever.
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+    ]
+    result = _maybe_compact(
+        make_console(file=StringIO(), width=80),
+        cast("Any", FakeChatClient([])),
+        "test-model",
+        messages,
+        None,
+        step_timeout=0,
+        context_limit=262144,
+        context_used=182519,
+        sleep=time.sleep,
+        step=2,
+        force=True,
+    )
+    assert result == 2
+
+
+def test_maybe_compact_forced_bypasses_threshold_and_backoff(
+    tmp_path: Path,
+) -> None:
+    # After a 400 the reported usage may still be below the 80% /
+    # 24000-token thresholds (it predates the tool results), and a
+    # previous failure at the same step must not block the retry.
+    client = FakeChatClient([[_chunk(content=_valid_summary())]])
+    messages: list[ChatCompletionMessageParam] = [
+        cast("ChatCompletionMessageParam", {"role": "system", "content": ""}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "task"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a1"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u2"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a2"}),
+        cast("ChatCompletionMessageParam", {"role": "user", "content": "u3"}),
+        cast("ChatCompletionMessageParam", {"role": "assistant", "content": "a3"}),
+    ]
+    result = _maybe_compact(
+        make_console(file=StringIO(), width=80),
+        client,
+        "test-model",
+        messages,
+        SessionStore(tmp_path / "s.jsonl"),
+        step_timeout=0,
+        context_limit=262144,
+        context_used=182519,  # 69.6%: below every trigger
+        sleep=lambda _s: None,
+        last_failed_at=2,
+        step=2,
+        force=True,
+    )
+    assert result is None
+    assert len(client.completions.calls) == 1
+    assert len(messages) == 7  # middle (3) replaced by one summary
 
 
 def test_maybe_compact_unfittable_never_sends(tmp_path: Path) -> None:

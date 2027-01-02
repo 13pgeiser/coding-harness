@@ -28,7 +28,7 @@ from .compaction import (
 from .config import DEFAULT_REASONING_EFFORT, DEFAULT_STEP_TIMEOUT
 from .dispatch import execute_tool
 from .guard import LoopDetection, LoopGuard, format_detection, prune_messages
-from .requests import _fetch_step
+from .requests import _fetch_step, _is_context_length_error
 from .timeouts import StepTimeoutError, run_with_timeout
 from .tokens import truncate_tool_output
 from .ui_panels import (
@@ -273,11 +273,13 @@ def _maybe_compact(  # noqa: PLR0913
     sleep: Callable[[float], None],
     last_failed_at: int | None = None,
     step: int = 0,
+    force: bool = False,
 ) -> int | None:
     """Compact the history when the proxy-reported usage is near the limit.
 
-    A no-op unless :func:`needs_compaction` triggers and there is a
-    middle slice to summarise. The summary is requested statelessly
+    A no-op unless :func:`needs_compaction` triggers (or ``force`` is
+    set, after a 400 rejecting the request as over-long) and there is
+    a middle slice to summarise. The summary is requested statelessly
     (no tools, long timeout) from the **live** middle slice — never
     from the session log, which may hold guard-pruned tool results
     the model no longer sees — and fitted into ``context_limit``
@@ -292,15 +294,23 @@ def _maybe_compact(  # noqa: PLR0913
     deferred until ``step`` advances by at least one, so a
     persistent failure cannot hammer the proxy every step. The
     step of the last failure (or ``None``) is returned so the
-    caller can track it across steps.
+    caller can track it across steps. A forced attempt ignores
+    that back-off (the alternative is a fatal 400) but still
+    records the failure, so a repeat rejection in the same step
+    does not retry compaction in a loop.
     """
-    if last_failed_at is not None and step - last_failed_at < 1:
+    if not force and last_failed_at is not None and step - last_failed_at < 1:
         return last_failed_at
-    if not needs_compaction(context_used=context_used, context_limit=context_limit):
+    if not force and not needs_compaction(
+        context_used=context_used, context_limit=context_limit
+    ):
         return last_failed_at
     middle, recent = split_for_compaction(messages)
     if not middle:
-        return last_failed_at
+        # Forced (post-400) there is nothing to summarise: report a
+        # failure, not success, so the caller raises instead of
+        # retrying an unchanged history forever.
+        return step if force else last_failed_at
     summary = _request_summary(
         console,
         client,
@@ -414,7 +424,7 @@ def _request_summary(  # noqa: PLR0913
 
 
 # The agent loop
-def run_agent(  # noqa: PLR0913
+def run_agent(  # noqa: C901, PLR0912, PLR0913
     client: _ChatClient,
     model: str,
     task: str,
@@ -457,7 +467,13 @@ def run_agent(  # noqa: PLR0913
     (or fewer than 24000 tokens remain), the middle of the history
     is summarised by a separate stateless completion and replaced by
     a single summary message, keeping the system prompt, the initial
-    goal and the most recent messages verbatim. When ``session`` is
+    goal and the most recent messages verbatim. If the proxy instead
+    rejects a request with a 400 saying it exceeds the context
+    length — the reported usage lags the last tool result, so one
+    oversized result can jump the history past the limit in a single
+    step — the history is compacted once and the step retried; a
+    second rejection, or a failed compaction, ends the run instead
+    of crashing on the unhandled exception. When ``session`` is
     given, every exchange is recorded in its event log; with
     ``resume`` the loop continues from ``initial_messages`` instead
     of a fresh history.
@@ -495,6 +511,46 @@ def run_agent(  # noqa: PLR0913
         except StepTimeoutError as exc:
             console.print(f"[Stopped]: {exc}")
             return
+        except Exception as exc:
+            if not _is_context_length_error(exc):
+                raise
+            # The proxy rejected the history as over-long. The last
+            # reported usage predates the tool results just appended,
+            # so the 80% / 24000-token check cannot have fired yet.
+            # Compact once (ignoring the failure back-off: the
+            # alternative is a crash) and retry this step; a second
+            # rejection, or a failed compaction, is fatal.
+            if context_limit is None:
+                raise
+            console.print(
+                warning_panel(
+                    f"Model request exceeded the context length "
+                    f"({exc}); compacting and retrying this step.",
+                    title="Context limit exceeded",
+                ),
+            )
+            if (
+                _maybe_compact(
+                    console,
+                    client,
+                    model,
+                    messages,
+                    session,
+                    step_timeout=step_timeout,
+                    context_limit=context_limit,
+                    context_used=context_used,
+                    sleep=sleep,
+                    last_failed_at=last_compaction_failed_at,
+                    step=step,
+                    force=True,
+                )
+                is not None
+            ):
+                # Compaction failed (or had no middle slice): the
+                # history is unchanged, so a retry would 400 again.
+                raise
+            step -= 1  # retry this step rather than counting it twice
+            continue
         if usage is not None:
             context_used = usage
         _append_message(

@@ -23,7 +23,29 @@ if TYPE_CHECKING:
 
     from .client import _ChatClient
 
-__all__ = ["_fetch_step", "_is_transient_error", "_request_once", "_request_response"]
+__all__ = [
+    "_fetch_step",
+    "_is_context_length_error",
+    "_is_transient_error",
+    "_request_once",
+    "_request_response",
+]
+
+
+def _is_context_length_error(exc: Exception) -> bool:
+    """Return ``True`` for a 400 rejecting the request as over-long.
+
+    Proxies phrase it variously (``maximum context length … the
+    request (N tokens) exceeds the available context size``,
+    ``context length exceeded`` …); the only common ground is a 400
+    ``APIStatusError`` whose message mentions a context length. Other
+    400s (bad tool-call JSON, unknown model, …) are permanent and
+    must still fail immediately — re-sending a compacted history
+    would not fix them.
+    """
+    if not isinstance(exc, APIStatusError) or exc.status_code != 400:  # noqa: PLR2004
+        return False
+    return "context length" in str(exc).lower()
 
 
 def _is_transient_error(exc: Exception) -> bool:

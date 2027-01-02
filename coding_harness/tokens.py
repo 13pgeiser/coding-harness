@@ -181,8 +181,30 @@ def count_tokens(text: str) -> int:
 
 
 def is_truncated_output(text: str) -> bool:
-    """Return ``True`` if ``text`` already carries a truncation marker."""
-    return TRUNCATION_MARKER in text
+    """Return ``True`` if ``text`` already carries a truncation notice.
+
+    Only a notice appended by :func:`truncate_tool_output` itself
+    counts: it is the final line of the text, starts with
+    ``[output truncated by the harness: the original output was …``
+    and names the ``(limit: … tokens)`` it cut to. A bare
+    ``[output truncated`` occurring inside the *content* (e.g. a
+    ``grep`` over a session log that itself recorded a truncated
+    result) is data, not a truncation: treating it as one used to
+    skip truncation entirely and let a 112k-token dump into the
+    history uncut, past the context limit.
+    """
+    index = text.rfind(TRUNCATION_MARKER)
+    if index == -1:
+        return False
+    tail = text[index:]
+    return (
+        "\n" not in tail
+        and tail.startswith(
+            f"{TRUNCATION_MARKER} by the harness: the original output was ",
+        )
+        and "(limit:" in tail
+        and tail.rstrip().endswith("]")
+    )
 
 
 def truncate_tool_output(text: str, *, max_tokens: int = MAX_TOOL_TOKENS) -> str:
@@ -193,8 +215,10 @@ def truncate_tool_output(text: str, *, max_tokens: int = MAX_TOOL_TOKENS) -> str
     boundary estimated at 4 characters per token), keeping the head of
     the output, and a notice reporting the original token count is
     appended. The notice itself is not counted against the budget.
-    Truncated text is never re-truncated, so truncation is idempotent
-    and never strips the notice off.
+    Text already truncated by this function is never re-truncated, so
+    truncation is idempotent and never strips the notice off; a
+    ``[output truncated`` inside the content is data and does not
+    exempt the text.
     """
     if max_tokens <= 0 or not text or is_truncated_output(text):
         return text
@@ -207,7 +231,7 @@ def truncate_tool_output(text: str, *, max_tokens: int = MAX_TOOL_TOKENS) -> str
         keep = max(0, (max_tokens - 1) * 4)
         body = text[:keep]
     else:
-        body = encoder.decode(tokens[:max_tokens])
+        body = encoder.decode(tokens[: max(1, max_tokens)])
     return (
         f"{body}\n{TRUNCATION_MARKER} by the harness: the original output "
         f"was {total} tokens (limit: {max_tokens} tokens); the remainder "

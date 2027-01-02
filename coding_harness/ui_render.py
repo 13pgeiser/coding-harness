@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from rich.panel import Panel
 from rich.text import Text
 
+from .tokens import is_truncated_output
 from .ui_panels import (
     MAX_TOOL_LINES,
     cap_lines,
@@ -189,7 +190,7 @@ def render_tool_result(
     tokens) is also flagged with a yellow warning panel, so the user
     sees that the model only received the head of the output.
     """
-    if "[output truncated" in result:
+    if is_truncated_output(result):
         console.print(
             warning_panel(
                 f"{name} output exceeded the token limit and was truncated "

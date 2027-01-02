@@ -1136,6 +1136,60 @@ def test_execute_tool_truncates_huge_output(tmp_path: Path) -> None:
     assert "[output truncated" in result
 
 
+def test_truncate_tool_output_marker_inside_content_does_not_exempt() -> None:
+    # Regression for fail/fail.log: the model grepped a session log
+    # that itself recorded a truncated result, so the raw output
+    # contained "[output truncated …]" in its middle. The old
+    # substring check exempted the whole 323k-character dump, which
+    # landed in the history uncut (112634 tokens) and pushed the
+    # next request to 288071 > 262144.
+    text = (
+        "head line\n"
+        "[output truncated by the harness: the original output was "
+        "23229 tokens (limit: 16384 tokens); the remainder was dropped"
+        " so the context is not flooded. Re-run with narrower output"
+        " (e.g. head, grep, or a smaller range) if you need the rest.]\n"
+        + "word "
+        * (MAX_TOOL_TOKENS + 5000)
+    )
+    assert not is_truncated_output(text)
+    truncated = truncate_tool_output(text)
+    assert is_truncated_output(truncated)
+    assert truncated.startswith("head line")
+    assert count_tokens(truncated) <= MAX_TOOL_TOKENS + 64
+    # Truncating the truncated result again is a no-op.
+    assert truncate_tool_output(truncated) == truncated
+
+
+def test_is_truncated_output_requires_a_harness_notice() -> None:
+    assert not is_truncated_output("[output truncated")
+    assert not is_truncated_output("x\n[output truncated by the harness: …]\ntail")
+    assert not is_truncated_output(
+        "x\n[output truncated by the harness: the original output was 1 tokens "
+        "(limit: 2 tokens); done.] extra",
+    )
+    assert is_truncated_output(
+        "x\n[output truncated by the harness: the original output was 1 tokens "
+        "(limit: 2 tokens); done.]",
+    )
+
+
+def test_execute_tool_truncates_output_containing_marker(tmp_path: Path) -> None:
+    # A file whose body embeds a previous truncation notice must
+    # still be capped (the notice is data, not an exemption).
+    path = tmp_path / "marker.txt"
+    path.write_text(
+        "1: [output truncated by the harness: the original output was "
+        "9 tokens (limit: 16384 tokens); the remainder was dropped.]\n"
+        + "word "
+        * (MAX_TOOL_TOKENS + 5000),
+        encoding="utf-8",
+    )
+    result = execute_tool("read_file", {"path": str(path)})
+    assert is_truncated_output(result)
+    assert count_tokens(result) <= MAX_TOOL_TOKENS + 64
+
+
 def test_execute_tool_write_then_read_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "round.txt"
     execute_tool("write_file", {"path": str(path), "content": "alpha\nbeta\n"})
